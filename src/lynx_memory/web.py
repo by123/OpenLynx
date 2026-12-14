@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from importlib import resources
 from pathlib import Path
 from typing import Iterator, Optional
@@ -24,7 +24,10 @@ from pydantic import BaseModel
 
 from . import projects as projects_mod
 from .config import GLOBAL_DATA_DIR, find_project_root, load_env
-from .storage import Memory, get_shared_memory, memory_lock
+from .embeddings import embedding_backend
+from .storage import Memory, SyncUnavailable, get_shared_memory, memory_lock
+from .storage._base import resolve_sync
+from .storage._crud import TURN_HOST, turn_filter
 
 logger = logging.getLogger("lynx_memory.web")
 if not logging.getLogger().handlers:
@@ -75,16 +78,23 @@ def _sqlite_turn_count(data_dir: Path) -> int:
 
 
 @contextmanager
-def _memory_for(scope: str) -> Iterator[Memory]:
-    """Yield a process-shared Memory for `scope`, serialized per data_dir.
-
-    The instance is cached process-wide (chromadb init is expensive and
-    racy if re-entered concurrently); the per-store RLock ensures we don't
-    interleave multi-statement work across requests.
-    """
+def _memory_for(scope: str, *, write: bool = False) -> Iterator[Memory]:
+    """Keep Chroma cached, but never reuse a libSQL handle across requests."""
     d = _scope_dir(scope)
     if d is None:
         raise HTTPException(status_code=404, detail=f"scope {scope!r} not available")
+    url, token, enabled = resolve_sync(d)
+    if enabled and url and token:
+        # A hook can update the embedded replica in another process between
+        # requests. Its old libSQL page cache can then report false corruption.
+        # Open and close under the same inter-process lock used by hooks.
+        try:
+            mem = Memory(data_dir=d, strict_sync=True, read_only_replica=not write)
+        except SyncUnavailable as exc:
+            raise HTTPException(status_code=503, detail="Replica unavailable. Please retry.") from exc
+        with closing(mem):
+            yield mem
+        return
     with memory_lock(d):
         yield get_shared_memory(d)
 
@@ -237,6 +247,8 @@ def create_app() -> FastAPI:
             "global_dir": str(GLOBAL_DATA_DIR),
             "cwd": str(cwd),
             "current_id": current_id,
+            "embedding_backend": embedding_backend(),
+            "summary_enabled": os.getenv("SUMMARY_ENABLED", "1").lower() not in ("0", "false", "off", "no"),
             "scanned_at": reg.get("scanned_at"),
             "scopes": scopes,
         }
@@ -268,6 +280,22 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="project not found")
         return {"ok": True}
 
+    @app.get("/api/overview")
+    def overview(scope: str = "global") -> dict:
+        with _memory_for(scope) as mem:
+            hosts = mem.db.execute(
+                f"SELECT {TURN_HOST} AS host, COUNT(*) FROM turns t "
+                "WHERE deleted_at IS NULL GROUP BY host"
+            ).fetchall()
+            days = mem.db.execute(
+                "SELECT date(ts, 'unixepoch', 'localtime') AS day, COUNT(*) "
+                "FROM turns WHERE deleted_at IS NULL GROUP BY day"
+            ).fetchall()
+            sessions = mem.db.execute(
+                "SELECT COUNT(DISTINCT session_id) FROM turns WHERE deleted_at IS NULL"
+            ).fetchone()[0]
+        return {"hosts": dict(hosts), "activity": dict(days), "sessions": sessions}
+
     @app.get("/api/turns")
     def get_turns(
         scope: str = "global",
@@ -278,21 +306,30 @@ def create_app() -> FastAPI:
         mode: str = "keyword",
         since: Optional[float] = None,
         until: Optional[float] = None,
+        host: Optional[str] = None,
+        referenced: bool = False,
     ) -> dict:
         page = max(1, page)
         page_size = max(1, min(200, page_size))
+        filters = dict(tag=tag, since=since, until=until, host=host, referenced=referenced)
         with _memory_for(scope) as mem:
             if mode == "semantic" and q:
-                hits = mem.search(q, top_k=page_size, min_score=0.0, source="turns")
+                where, params = turn_filter(**filters)
+                if embedding_backend() == "local":
+                    from .storage._local import search_local
+
+                    hits = search_local(mem.db, q, page_size, 0.0, "turns", filters=filters)
+                else:
+                    hits = mem.search(q, top_k=page_size, min_score=0.0, source="turns")
                 ids = [h["id"] for h in hits]
                 items: list[dict] = []
                 if ids:
                     placeholders = ",".join("?" for _ in ids)
                     rows = mem.db.execute(
                         f"SELECT id, session_id, ts, cwd, user_msg, assistant_msg, "
-                        f"summary, summary_source, summary_model, summary_ts "
-                        f"FROM turns WHERE id IN ({placeholders}) AND deleted_at IS NULL",
-                        ids,
+                        f"summary, summary_source, summary_model, summary_ts, {TURN_HOST} AS host "
+                        f"FROM turns t WHERE id IN ({placeholders}) AND {where}",
+                        [*ids, *params],
                     ).fetchall()
                     by_id = {r["id"]: dict(r) for r in rows}
                     ordered = [by_id[i] for i in ids if i in by_id]
@@ -301,15 +338,11 @@ def create_app() -> FastAPI:
                     for it in ordered:
                         it["score"] = score_by_id.get(it["id"])
                     items = ordered
-                if since is not None:
-                    items = [it for it in items if it.get("ts", 0) >= since]
-                if until is not None:
-                    items = [it for it in items if it.get("ts", 0) < until]
                 _attach_retrieval_counts(mem, items)
                 return {"items": items, "total": len(items), "mode": "semantic"}
             offset = (page - 1) * page_size
-            items = mem.list_turns(limit=page_size, offset=offset, query=q, tag=tag, since=since, until=until)
-            total = mem.count_turns(query=q, tag=tag, since=since, until=until)
+            items = mem.list_turns(limit=page_size, offset=offset, query=q, **filters)
+            total = mem.count_turns(query=q, **filters)
             _attach_retrieval_counts(mem, items)
             return {"items": items, "total": total, "mode": "keyword"}
 
@@ -444,13 +477,13 @@ def create_app() -> FastAPI:
         # Set-based delete: one UPDATE per chunk + a single batched vector
         # delete + one commit, instead of a write/round-trip per id (which on a
         # synced store is one remote push per id).
-        with _memory_for(scope) as mem:
+        with _memory_for(scope, write=True) as mem:
             deleted = mem.forget_many(ids)
         return {"ok": True, "deleted": deleted}
 
     @app.delete("/api/turns/{scope}/{turn_id}")
     def delete_turn(scope: str, turn_id: str) -> dict:
-        with _memory_for(scope) as mem:
+        with _memory_for(scope, write=True) as mem:
             ok = mem.forget(turn_id)
         if not ok:
             raise HTTPException(status_code=404, detail="turn not found")
@@ -458,7 +491,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/turns/{scope}/{turn_id}/tags")
     def add_turn_tag(scope: str, turn_id: str, body: TagBody) -> dict:
-        with _memory_for(scope) as mem:
+        with _memory_for(scope, write=True) as mem:
             ok = mem.add_tag(turn_id, body.name, kind=body.kind, source="manual")
         if not ok:
             raise HTTPException(status_code=400, detail="could not add tag")
@@ -466,7 +499,7 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/turns/{scope}/{turn_id}/tags/{tag}")
     def remove_turn_tag(scope: str, turn_id: str, tag: str) -> dict:
-        with _memory_for(scope) as mem:
+        with _memory_for(scope, write=True) as mem:
             ok = mem.remove_tag(turn_id, tag)
         if not ok:
             raise HTTPException(status_code=404, detail="tag not on turn")
@@ -505,7 +538,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=502, detail=detail)
         summary, source, used_model = result
 
-        with _memory_for(scope) as mem:
+        with _memory_for(scope, write=True) as mem:
             ok = mem.set_summary(turn_id, summary, source=source, model=used_model)
         if not ok:
             raise HTTPException(status_code=404, detail="turn not found")

@@ -18,7 +18,8 @@ export function stripMd(s: string): string {
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/[*_~>`]/g, "")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+    .replace(/[*~>`]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }

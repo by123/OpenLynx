@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  Overview,
   RetrievalDetail,
   RetrievalsResponse,
   Scope,
@@ -27,6 +28,7 @@ async function jsonFetch<T>(input: RequestInfo, init?: RequestInit): Promise<T> 
 }
 
 export const api = {
+  overview: (scope: Scope) => jsonFetch<Overview>(`/api/overview?scope=${encodeURIComponent(scope)}`),
   scopes: () => jsonFetch<ScopesResponse>("/api/scopes"),
 
   worklogIndex: () => jsonFetch<WorklogIndex>("/api/worklog/index"),
@@ -51,6 +53,8 @@ export const api = {
     page?: number;
     pageSize?: number;
     q?: string;
+    host?: string;
+    referenced?: boolean;
     tag?: string;
     mode?: SearchMode;
     since?: number;
@@ -61,6 +65,8 @@ export const api = {
     if (params.page) sp.set("page", String(params.page));
     if (params.pageSize) sp.set("page_size", String(params.pageSize));
     if (params.q) sp.set("q", params.q);
+    if (params.host) sp.set("host", params.host);
+    if (params.referenced) sp.set("referenced", "true");
     if (params.tag) sp.set("tag", params.tag);
     if (params.mode) sp.set("mode", params.mode);
     if (params.since !== undefined) sp.set("since", String(params.since));

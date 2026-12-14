@@ -1,6 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  ArrowUpRight, Asterisk, CalendarBlank, CaretDown, CaretLeft, CaretRight, CheckSquare,
+  ClockCounterClockwise, List, MagnifyingGlass, OpenAiLogo, Planet, Robot,
+  SortDescending, Square, SquaresFour, Stack, Tag, X, ArrowElbowDownLeft,
+} from "@phosphor-icons/react";
+import { Activity } from "./Activity";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { Lens, RetrievalSummary, Scope, SearchMode, Selection, TagInfo, Turn } from "../types";
+import type { Lens, Overview, RetrievalSummary, Scope, SearchMode, Selection, TagInfo, Turn } from "../types";
 import { fmtTs, preview } from "../utils/format";
 import { useI18n } from "../i18n";
 
@@ -12,15 +18,16 @@ function dayRange(d: string): { since?: number; until?: number } {
   const start = new Date(`${d}T00:00:00`);
   if (Number.isNaN(start.getTime())) return {};
   const since = Math.floor(start.getTime() / 1000);
-  return { since, until: since + 86400 };
+  start.setDate(start.getDate() + 1);
+  return { since, until: start.getTime() / 1000 };
 }
 
 interface Props {
   scope: Scope;
   lens: Lens;
-  scopesReady: boolean;
+  project: string;
+  local: boolean;
   refreshKey: number;
-  selectedId: string | null;
   onSelect: (sel: Selection) => void;
   /** Notify the parent that turn counts changed (e.g. after a bulk delete) so
    *  the scope tab badges can refresh. */
@@ -29,8 +36,21 @@ interface Props {
 
 type Source = "all" | "top";
 
-export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, onSelect, onCountsChanged }: Props) {
-  const { t } = useI18n();
+function HostIcon({ host }: { host: string }) {
+  if (host === "Codex") return <OpenAiLogo weight="bold" className="codex" />;
+  if (host === "Antigravity") return <Planet weight="fill" className="agy" />;
+  if (host === "Claude Code") return <Asterisk weight="bold" className="claude" />;
+  return <Robot />;
+}
+
+export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, onCountsChanged }: Props) {
+  const { t, lang } = useI18n();
+  const memory = lens === "memory";
+  const [overview, setOverview] = useState<Overview>();
+  const [overviewError, setOverviewError] = useState("");
+  const [host, setHost] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const gallery = useRef<HTMLElement>(null);
   const [query, setQuery] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [mode, setMode] = useState<SearchMode>("keyword");
@@ -55,7 +75,7 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
   const [memItems, setMemItems] = useState<Turn[]>([]);
   const [retItems, setRetItems] = useState<RetrievalSummary[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   // batch select + delete (memory lens only)
@@ -65,15 +85,15 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
   const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
-    setQuery("");
-    setSubmitted("");
-    setActiveTag(null);
-    setSource("all");
-    setDate("");
-    setPage(1);
-    setSelectMode(false);
-    setSelectedIds(new Set());
-  }, [lens, scope]);
+    const focus = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !document.querySelector('[role="dialog"]')) {
+        e.preventDefault();
+        searchInput.current?.select();
+      }
+    };
+    window.addEventListener("keydown", focus);
+    return () => window.removeEventListener("keydown", focus);
+  }, []);
 
   const toggleSelect = (id: string) =>
     setSelectedIds((prev) => {
@@ -93,9 +113,14 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
     setSelectedIds(new Set());
   };
 
+  // Changing the search scope must never leave an invisible selection armed.
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [host, date, activeTag, mode, source, submitted]);
+
   const handleBulkDelete = async () => {
     const ids = [...selectedIds];
-    if (ids.length === 0) return;
+    if (ids.length === 0 || deleting) return;
     if (!window.confirm(t("select.confirm", { n: ids.length }))) return;
     setDeleting(true);
     setError(null);
@@ -114,25 +139,30 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
   };
 
   useEffect(() => {
-    if (!scopesReady || lens !== "memory") return;
-    api.tags(scope).then(setTags).catch(() => setTags([]));
-  }, [scope, lens, scopesReady, refreshKey]);
+    if (!memory) return;
+    let cancelled = false;
+    setOverviewError("");
+    api.tags(scope).then((rows) => { if (!cancelled) setTags(rows); }).catch(() => setTags([]));
+    api.overview(scope).then((result) => { if (!cancelled) setOverview(result); })
+      .catch((e) => { if (!cancelled) setOverviewError(String(e)); });
+    return () => { cancelled = true; };
+  }, [scope, memory, refreshKey, reloadTick]);
 
   useEffect(() => {
-    if (!scopesReady) return;
+    gallery.current?.scrollTo(0, 0);
+  }, [page]);
+
+  useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     (async () => {
       try {
-        if (lens === "memory" && source === "top") {
-          const r = await api.topReferenced(scope, PAGE_SIZE);
-          if (cancelled) return;
-          setMemItems(r.items);
-          setTotal(r.items.length);
-        } else if (lens === "memory") {
+        if (memory) {
           const r = await api.turns({
             scope,
+            host: host || undefined,
+            referenced: source === "top",
             page,
             pageSize: PAGE_SIZE,
             q: submitted || undefined,
@@ -143,11 +173,13 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
           if (cancelled) return;
           setMemItems(r.items);
           setTotal(r.total);
+          if (!r.items.length && page > 1) setPage(1);
         } else {
           const r = await api.retrievals({ scope, page, pageSize: PAGE_SIZE, q: submitted || undefined });
           if (cancelled) return;
           setRetItems(r.items);
           setTotal(r.total);
+          if (!r.items.length && page > 1) setPage(1);
         }
       } catch (e) {
         if (cancelled) return;
@@ -162,22 +194,23 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
     return () => {
       cancelled = true;
     };
-  }, [scope, lens, source, page, submitted, activeTag, mode, date, scopesReady, refreshKey, reloadTick]);
+  }, [scope, lens, source, page, submitted, activeTag, mode, date, host, refreshKey, reloadTick]);
 
   const totalPages = useMemo(() => {
-    if (source === "top") return 1;
     if (lens === "memory" && mode === "semantic" && submitted) return 1;
     return Math.max(1, Math.ceil(total / PAGE_SIZE));
-  }, [total, lens, source, mode, submitted]);
+  }, [total, lens, mode, submitted]);
 
   const onSearch = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
-    setSource("all");
+    if (mode === "semantic") setSource("all");
     setSubmitted(query.trim());
   };
 
   const onClear = () => {
+    setHost("");
+    setSource("all");
     setQuery("");
     setSubmitted("");
     setActiveTag(null);
@@ -186,287 +219,161 @@ export function MemoryGrid({ scope, lens, scopesReady, refreshKey, selectedId, o
   };
 
   const sortedTags = useMemo(() => [...tags].sort((a, b) => b.count - a.count), [tags]);
-  const hasFilter = Boolean(submitted || activeTag || date);
-
-  let statusText: string;
-  if (lens === "memory") {
-    if (source === "top") {
-      statusText = t("status.topReferenced", { n: total });
-    } else {
-      statusText =
-        t("status.memories", { n: total }) +
-        (date ? t("status.suffix.date", { date }) : "") +
-        (activeTag ? t("status.suffix.tag", { tag: activeTag }) : "") +
-        (submitted ? t("status.suffix.query", { q: submitted }) : "");
-    }
-  } else {
-    statusText = t("status.retrievals", { n: total }) + (submitted ? t("status.suffix.query", { q: submitted }) : "");
-  }
-
-  const isEmpty = !loading && (lens === "memory" ? memItems.length === 0 : retItems.length === 0);
+  const hasFilter = Boolean(submitted || activeTag || date || host || source === "top");
+  const ranked = memory && mode === "semantic" && Boolean(submitted);
+  const count = Object.values(overview?.hosts ?? {}).reduce((sum, n) => sum + n, 0);
+  const format = new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-GB", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const timestamp = (ts: number) => <time title={fmtTs(ts)}>{format.format(ts * 1000)}</time>;
+  const searchKey = memory ? "search.memory" : "search.prompts";
+  const chooseDay = (d: string) => { setPage(1); setDate(d); };
+  const retry = () => setReloadTick((n) => n + 1);
 
   return (
-    <main className={`gallery${deleting ? " busy" : ""}`}>
-      {deleting && (
-        <div className="busy-overlay" role="status" aria-live="polite">
-          <span className="spinner spinner-lg" aria-hidden="true" />
-          <span>{t("select.deleting")}</span>
+    <main className="gallery" ref={gallery}>
+      <div className="collection">
+        <div className="overview">
+          <div className="heading">
+            <h1>{memory ? project : t("view.retrieval")}</h1>
+            <div className="metrics">
+              {memory ? overview && <>
+                <Stack />{t("status.memories", { n: count.toLocaleString() })}
+                <i />{t("sessions", { n: overview.sessions.toLocaleString() })}
+              </> : local ? t("localHistory") : t("status.retrievals", { n: total })}
+            </div>
+          </div>
+          {overview && <Activity days={overview.activity} selected={date} onSelect={chooseDay} />}
         </div>
-      )}
-      <div className="gallery-toolbar">
-        <div className="gallery-toolbar-row">
-          <form className="gallery-search" onSubmit={onSearch}>
-            <input
-              placeholder={lens === "memory" ? t("search.memory") : t("search.prompts")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label={lens === "memory" ? t("search.memory.aria") : t("search.prompts.aria")}
-            />
+        {memory && <div className="hosts">
+          {["", "Codex", "Antigravity", "Claude Code"].map((key) => (
+            <button key={key} aria-pressed={key === host} onClick={() => { setHost(key); setPage(1); }}>
+              {key && <HostIcon host={key} />}{key || t("allHosts")}
+              <small>{key ? overview?.hosts[key] ?? 0 : count}</small>
+            </button>
+          ))}
+        </div>}
+        <div className="tools">
+          <form className="searchbox" onSubmit={onSearch}>
+            <MagnifyingGlass />
+            <input ref={searchInput} value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder={t(searchKey)} aria-label={t(searchKey + ".aria")} />
+            {query || submitted ? <>
+              {query.trim() !== submitted && <button type="submit" aria-label={t("wl.search.go")}><ArrowElbowDownLeft /></button>}
+              <button type="button" aria-label={t("clear")} onClick={() => { setSubmitted(""); setQuery(""); setPage(1); }}><X /></button>
+            </> : <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>}
+            {memory && <label className="choice mode">
+              {mode === "keyword" ? t("mode.keyword") : t(local ? "ranked" : "mode.semantic")}<CaretDown />
+              <select aria-label={t("mode.aria")} value={mode} onChange={(e) => {
+                setMode(e.target.value as SearchMode); setPage(1); setSource("all");
+              }}>
+                <option value="keyword">{t("mode.keyword")}</option>
+                <option value="semantic">{t(local ? "ranked" : "mode.semantic")}</option>
+              </select>
+            </label>}
           </form>
-
-          {lens === "memory" && (
-            <>
-              <div className="mode" role="radiogroup" aria-label={t("mode.aria")}>
-                <label className={mode === "keyword" ? "active" : ""}>
-                  <input type="radio" checked={mode === "keyword"} onChange={() => setMode("keyword")} />
-                  {t("mode.keyword")}
-                </label>
-                <label className={mode === "semantic" ? "active" : ""}>
-                  <input type="radio" checked={mode === "semantic"} onChange={() => setMode("semantic")} />
-                  {t("mode.semantic")}
-                </label>
-              </div>
-
-              <div className="source-toggle" role="tablist" aria-label={t("source.aria")}>
-                <button
-                  className={source === "all" ? "active" : ""}
-                  onClick={() => {
-                    setSource("all");
-                    setPage(1);
-                  }}
-                >
-                  {t("source.all")}
-                </button>
-                <button
-                  className={source === "top" ? "active" : ""}
-                  onClick={() => {
-                    setSource("top");
-                    setActiveTag(null);
-                    setPage(1);
-                  }}
-                  title={t("source.top.title")}
-                >
-                  {t("source.top")}
-                </button>
-              </div>
-
-              <input
-                type="date"
-                className="date-input"
-                value={date}
-                aria-label={t("date.aria")}
-                onChange={(e) => {
-                  setDate(e.target.value);
-                  setSource("all");
-                  setPage(1);
-                }}
-              />
-
-              {hasFilter && (
-                <button type="button" className="ghost-btn" onClick={onClear}>
-                  {t("clear")}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className={`ghost-btn select-toggle${selectMode ? " active" : ""}`}
-                onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
-                aria-pressed={selectMode}
-              >
-                {selectMode ? t("select.done") : t("select.enter")}
+          {memory && <>
+            <label className="control choice" title={t("date.aria")} data-on={!!date}>
+              <CalendarBlank /><span>{t("date")}</span>
+              <input type="date" aria-label={t("date.aria")} value={date}
+                onClick={(e) => e.currentTarget.showPicker?.()} onChange={(e) => chooseDay(e.target.value)} />
+            </label>
+            <label className="control choice" data-on={!!activeTag} title={tags.length ? t("tags") : t("noTags")}>
+              <Tag /><span>{t("tags")}</span><CaretDown />
+              <select aria-label={t("tags")} value={activeTag ?? ""} onChange={(e) => {
+                setPage(1); setActiveTag(e.target.value || null);
+              }}>
+                <option value="">{t(tags.length ? "source.all" : "noTags")}</option>
+                {sortedTags.map((tag) => <option key={tag.name} value={tag.name}>{tag.name} ({tag.count})</option>)}
+              </select>
+            </label>
+            {!ranked && <label className="control choice" title={t("source.aria")} data-on={source === "top"}>
+              <SortDescending /><span>{t(source === "top" ? "source.top" : "recent")}</span><CaretDown />
+              <select aria-label={t("source.aria")} value={source} onChange={(e) => {
+                setPage(1); setSource(e.target.value as Source);
+              }}>
+                <option value="all">{t("recent")}</option>
+                <option value="top">{t("source.top")}</option>
+              </select>
+            </label>}
+            <button className="control" aria-pressed={selectMode} title={t("select.enter")}
+              aria-label={t(selectMode ? "select.done" : "select.enter")}
+              onClick={() => selectMode ? exitSelect() : setSelectMode(true)}><CheckSquare /></button>
+          </>}
+          <div className="view-toggle" role="group" aria-label={t("view.layout")}>
+            {(["grid", "list"] as const).map((v) => (
+              <button key={v} aria-label={t("view." + v)} title={t("view." + v)}
+                aria-pressed={view === v} onClick={() => setView(v)}>
+                {v === "grid" ? <SquaresFour weight="fill" /> : <List weight="bold" />}
               </button>
-            </>
-          )}
-
-          <div className="view-toggle" role="tablist" aria-label={t("view.layout")}>
-            <button
-              role="tab"
-              aria-selected={view === "grid"}
-              className={view === "grid" ? "active" : ""}
-              onClick={() => setView("grid")}
-              title={t("view.grid")}
-              aria-label={t("view.grid")}
-            >
-              ▦
-            </button>
-            <button
-              role="tab"
-              aria-selected={view === "list"}
-              className={view === "list" ? "active" : ""}
-              onClick={() => setView("list")}
-              title={t("view.list")}
-              aria-label={t("view.list")}
-            >
-              ☰
-            </button>
+            ))}
           </div>
         </div>
-
-        {lens === "memory" && source === "all" && sortedTags.length > 0 && (
-          <div className="tag-strip">
-            {sortedTags.map((tg) => (
-              <button
-                key={tg.name}
-                className={activeTag === tg.name ? "tag-pill active" : "tag-pill"}
-                onClick={() => {
-                  setActiveTag((prev) => (prev === tg.name ? null : tg.name));
-                  setPage(1);
-                }}
-              >
-                {tg.name} <span className="count">{tg.count}</span>
+        {hasFilter && <div className="results-info">
+          {t(memory ? "status.memories" : "status.retrievals", { n: total })}
+          {date && <button onClick={() => chooseDay("")}>{date}<X /></button>}
+          {activeTag && <button onClick={() => { setActiveTag(null); setPage(1); }}>#{activeTag}<X /></button>}
+          {ranked && <span>{t("topMatches")}</span>}
+          <button className="link" onClick={onClear}>{t("clear")}</button>
+        </div>}
+        {selectMode && <div className="batch" aria-busy={deleting}>
+          {t("select.count", { n: selectedIds.size })}
+          <button className="link" disabled={loading || deleting} onClick={selectAllOnPage}>{t("select.all")}</button>
+          <button className="link" onClick={() => setSelectedIds(new Set())}>{t("select.clearSel")}</button>
+          <button className="danger-btn" disabled={!selectedIds.size || deleting} onClick={handleBulkDelete}>
+            {t(deleting ? "select.deleting" : "select.delete", { n: selectedIds.size })}
+          </button>
+          <button className="link" onClick={exitSelect}>{t("select.done")}</button>
+        </div>}
+        {(error || overviewError) && <div className="error">{error || overviewError} <button className="link" onClick={retry}>{t("retry")}</button></div>}
+        {loading ? <div className="empty"><span className="spinner" />{t("loading")}</div>
+          : !total && !error ? <div className="empty-panel">
+            <MagnifyingGlass size={32} />
+            <h2>{t(hasFilter ? "empty.noMatch" : memory ? "empty.noMemory" : "empty.noRetrieval")}</h2>
+            {(hasFilter || memory || !local) && <p>{t(hasFilter ? "empty.body.filter" : memory ? "empty.body.memory" : "empty.body.retrieval")}</p>}
+            {hasFilter && <button className="link" onClick={onClear}>{t("clear")}</button>}
+          </div> : (
+          <div className={"entries " + view}>
+            {memory ? memItems.map((m) => {
+              const checked = selectedIds.has(m.id);
+              const title = preview(m.user_msg, 125) || m.user_msg.slice(0, 95);
+              const excerpt = preview(m.summary || m.assistant_msg, 200);
+              return (
+                <button className="entry" key={m.id} aria-pressed={selectMode ? checked : undefined}
+                  onClick={() => selectMode ? toggleSelect(m.id) : onSelect({ kind: "memory", turn: m })}>
+                  <span className="byline">
+                    {selectMode && (checked ? <CheckSquare weight="fill" /> : <Square />)}
+                    <HostIcon host={m.host ?? ""} />{m.host}
+                    {timestamp(m.ts)}
+                  </span>
+                  <span className="snippet">
+                    <strong>{title}</strong>
+                    <span>{excerpt || m.assistant_msg.slice(0, 160)}</span>
+                  </span>
+                  <span className="entry-foot">
+                    {m.tags.slice(0, 2).map((tag) => <span className="chip" key={tag.name}>{tag.name}</span>)}
+                    {m.tags.length > 2 && <small>+{m.tags.length - 2}</small>}
+                    {!!m.retrieval_count && <span title={t("detail.retrievedTimes", { n: m.retrieval_count })}><ClockCounterClockwise /> {m.retrieval_count}</span>}
+                    {m.score != null && <small>{m.score.toFixed(2)}</small>}
+                    {!selectMode && <ArrowUpRight />}
+                  </span>
+                </button>
+              );
+            }) : retItems.map((it) => (
+              <button key={it.id} className="entry retrieval" onClick={() => onSelect({ kind: "retrieval", item: it })}>
+                <span className="byline"><ClockCounterClockwise />{it.scope_used}{timestamp(it.ts)}</span>
+                <span className="snippet"><strong>{preview(it.prompt, 140)}</strong></span>
+                <span className="entry-foot">{t("retrieval.hitsCard", { n: it.hit_count })}<ArrowUpRight /></span>
               </button>
             ))}
           </div>
         )}
-
-        <div className="gallery-status">
-          <span>{statusText}</span>
-          {loading && <span className="loading">{t("loading")}</span>}
-        </div>
-
-        {selectMode && lens === "memory" && (
-          <div className="select-bar">
-            <span className="select-count">{t("select.count", { n: selectedIds.size })}</span>
-            <div className="select-bar-actions">
-              <button type="button" className="ghost-btn" onClick={selectAllOnPage} disabled={deleting}>
-                {t("select.all")}
-              </button>
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={() => setSelectedIds(new Set())}
-                disabled={selectedIds.size === 0 || deleting}
-              >
-                {t("select.clearSel")}
-              </button>
-              <button
-                type="button"
-                className="danger-btn"
-                onClick={handleBulkDelete}
-                disabled={selectedIds.size === 0 || deleting}
-              >
-                {deleting ? (
-                  <>
-                    <span className="spinner" aria-hidden="true" />
-                    {t("select.deleting")}
-                  </>
-                ) : (
-                  t("select.delete", { n: selectedIds.size })
-                )}
-              </button>
-            </div>
-          </div>
-        )}
+        {totalPages > 1 && !loading && <div className="pagination">
+          <button disabled={page <= 1} onClick={() => setPage(page - 1)}><CaretLeft />{t("page.prev")}</button>
+          <span>{page} / {totalPages}</span>
+          <button disabled={page >= totalPages} onClick={() => setPage(page + 1)}>{t("page.next")}<CaretRight /></button>
+        </div>}
       </div>
-
-      {error && <div className="error" style={{ margin: "16px 24px" }}>{error}</div>}
-
-      {isEmpty ? (
-        <div className="empty-panel">
-          <div className="empty-title">
-            {submitted || activeTag
-              ? t("empty.noMatch")
-              : lens === "memory"
-                ? t("empty.noMemory")
-                : t("empty.noRetrieval")}
-          </div>
-          <p>
-            {submitted || activeTag
-              ? t("empty.body.filter")
-              : lens === "memory"
-                ? t("empty.body.memory")
-                : t("empty.body.retrieval")}
-          </p>
-        </div>
-      ) : (
-        <div className={view === "list" ? "card-list" : "card-grid"}>
-          {lens === "memory"
-            ? memItems.map((m) => {
-                const isSel = selectedIds.has(m.id);
-                return (
-                <button
-                  key={m.id}
-                  className={`card${selectedId === m.id ? " active" : ""}${selectMode ? " selecting" : ""}${isSel ? " selected" : ""}`}
-                  onClick={() => (selectMode ? toggleSelect(m.id) : onSelect({ kind: "memory", turn: m }))}
-                  aria-pressed={selectMode ? isSel : undefined}
-                >
-                  {selectMode && (
-                    <span className={`card-check${isSel ? " on" : ""}`} aria-hidden="true">
-                      {isSel ? "✓" : ""}
-                    </span>
-                  )}
-                  <span className="card-title">
-                    <span className="qa-tag qa-q">{t("qa.q")}</span>
-                    {preview(m.user_msg, 120)}
-                  </span>
-                  <span className="card-body">
-                    <span className="qa-tag qa-a">{t("qa.a")}</span>
-                    {preview(m.assistant_msg, 160)}
-                  </span>
-                  <span className="card-foot">
-                    {m.tags.length > 0 && (
-                      <span className="card-tags">
-                        {m.tags.slice(0, 3).map((tag) => (
-                          <span key={`${tag.kind}:${tag.name}`} className="entry-tag">
-                            {tag.name}
-                          </span>
-                        ))}
-                      </span>
-                    )}
-                    <span className="card-foot-right">
-                      {typeof m.retrieval_count === "number" && m.retrieval_count > 0 && (
-                        <span className="entry-ref">↘ {m.retrieval_count}</span>
-                      )}
-                      {typeof m.score === "number" && <span className="entry-score">{m.score.toFixed(2)}</span>}
-                      <span>{fmtTs(m.ts)}</span>
-                    </span>
-                  </span>
-                </button>
-                );
-              })
-            : retItems.map((it) => (
-                <button
-                  key={it.id}
-                  className={`card${selectedId === it.id ? " active" : ""}`}
-                  onClick={() => onSelect({ kind: "retrieval", item: it })}
-                >
-                  <span className="card-title">{preview(it.prompt, 96)}</span>
-                  <span className="card-body card-body-muted">{t("retrieval.hitsCard", { n: it.hit_count })}</span>
-                  <span className="card-foot">
-                    <span className="card-foot-right">
-                      {it.scope_used && <span className="hit-scope">{it.scope_used}</span>}
-                      <span>{fmtTs(it.ts)}</span>
-                    </span>
-                  </span>
-                </button>
-              ))}
-        </div>
-      )}
-
-      {totalPages > 1 && (
-        <div className="pagination">
-          <button disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-            {t("page.prev")}
-          </button>
-          <span>
-            {page} / {totalPages}
-          </span>
-          <button disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
-            {t("page.next")}
-          </button>
-        </div>
-      )}
     </main>
   );
 }

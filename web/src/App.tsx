@@ -1,3 +1,7 @@
+import {
+  ArrowClockwise, BookOpenText, Cat, CaretRight, ClockCounterClockwise, Folder,
+  GearSix, Globe, Moon, Question, SidebarSimple, Stack, Sun, X,
+} from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "./api";
@@ -36,147 +40,110 @@ export default function App() {
     }
   }, [theme]);
 
-  useEffect(() => {
-    api.scopes().then((s) => {
-      setScopes(s);
-      // Default to the cwd's project when it has memories, else the global store.
-      const cur = s.scopes.find((x) => x.id === s.current_id);
-      setScope(cur && cur.kind === "project" && cur.turn_count > 0 ? cur.id : "global");
-    });
-  }, []);
+  const [error, setError] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const reloadScopes = () => setRevision((n) => n + 1);
 
-  // Re-fetch the tab list after the Settings panel rescans or toggles visibility,
-  // keeping the current selection if it's still visible.
-  const reloadScopes = () => {
+  useEffect(() => {
+    let cancelled = false;
+    setError("");
     api.scopes().then((s) => {
+      if (cancelled) return;
+      const visible = s.scopes.filter((x) => !x.hidden);
+      const current = visible.find((x) => x.id === s.current_id && x.turn_count > 0);
+      setScope((id) => scopes && visible.some((x) => x.id === id) ? id : current?.id ?? "global");
       setScopes(s);
-      setScope((cur) => {
-        const visible = s.scopes.filter((x) => !x.hidden);
-        if (visible.some((x) => x.id === cur)) return cur;
-        if (visible.some((x) => x.id === s.current_id)) return s.current_id;
-        return "global";
-      });
-    });
-  };
+    }).catch((e) => { if (!cancelled) setError(String(e)); });
+    return () => { cancelled = true; };
+  }, [revision]);
+
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => { if (e.key === "Escape") setMobileNav(false); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, []);
 
   const visibleScopes = useMemo(() => scopes?.scopes.filter((s) => !s.hidden) ?? [], [scopes]);
   const activeScope = useMemo(
     () => scopes?.scopes.find((s) => s.id === scope) ?? null,
     [scopes, scope],
   );
-  const globalPath = scopes?.global_dir ?? "";
+  const project = activeScope?.kind === "project" ? activeScope.name : t("scope.all");
+  const local = scopes?.embedding_backend === "local";
+  const navigation = { memory: Stack, retrieval: ClockCounterClockwise, worklog: BookOpenText };
 
   useEffect(() => {
-    document.title =
-      activeScope && activeScope.kind === "project" ? `Openlynx · ${activeScope.name}` : "Openlynx";
-  }, [activeScope]);
+    document.title = lens === "worklog" ? t("view.worklog") + " · OpenLynx" : project + " · OpenLynx";
+  }, [project, lens, lang]);
 
-  const changeScope = (s: Scope) => {
-    setScope(s);
-    setSelection(null);
+  const refresh = () => {
+    reloadScopes();
+    setRefreshKey((k) => k + 1);
   };
-  const changeLens = (l: Lens) => {
-    setLens(l);
-    setSelection(null);
-  };
-
-  const selectedId = selection ? (selection.kind === "memory" ? selection.turn.id : selection.item.id) : null;
 
   return (
-    <div className="layout">
-      <header className="topbar">
+    <div className={`layout${collapsed ? " collapsed" : ""}${mobileNav ? " mobile-open" : ""}`}>
+      {mobileNav && <button className="scrim" aria-label={t("close")} onClick={() => setMobileNav(false)} />}
+      <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark" />
-          <span className="brand-name">Openlynx</span>
-          <span className="brand-sub">{t("brand.sub")}</span>
+          <span><Cat weight="fill" size={23} /></span>OpenLynx
+          <button className="icon-btn mobile-close" aria-label={t("close")} onClick={() => setMobileNav(false)}><X /></button>
         </div>
-
-        <div className="view-switch" role="tablist" aria-label="view">
-          <button
-            role="tab"
-            className={`view-pill${lens === "memory" ? " active" : ""}`}
-            onClick={() => changeLens("memory")}
-            title={t("view.memory.title")}
-          >
-            {t("view.memory")}
-          </button>
-          <button
-            role="tab"
-            className={`view-pill${lens === "retrieval" ? " active" : ""}`}
-            onClick={() => changeLens("retrieval")}
-            title={t("view.retrieval.title")}
-          >
-            {t("view.retrieval")}
-          </button>
-          <button
-            role="tab"
-            className={`view-pill${lens === "worklog" ? " active" : ""}`}
-            onClick={() => changeLens("worklog")}
-            title={t("view.worklog.title")}
-          >
-            {t("view.worklog")}
-          </button>
+        <nav>
+          {(Object.keys(navigation) as Lens[]).map((key) => {
+            const Icon = navigation[key];
+            return <button key={key} aria-current={lens === key ? "page" : undefined}
+              title={t("view." + key + ".title")}
+              onClick={() => { setLens(key); setMobileNav(false); }}>
+              <Icon weight={lens === key ? "fill" : "regular"} />{t("view." + key)}
+            </button>;
+          })}
+        </nav>
+        <div className="project-label">{t("projects")}</div>
+        <div className="stores">
+          {visibleScopes.map((s) => {
+            const Icon = s.kind === "global" ? Globe : Folder;
+            const active = scope === s.id && lens !== "worklog";
+            return <button key={s.id} aria-current={active || undefined} title={s.root ?? s.dir}
+              onClick={() => { setScope(s.id); if (lens === "worklog") setLens("memory"); setMobileNav(false); }}>
+              <Icon weight={active ? "fill" : "regular"} />
+              <span>{s.kind === "global" ? t("scope.all") : s.name}</span><small>{s.turn_count.toLocaleString()}</small>
+            </button>;
+          })}
         </div>
-
-        <div className="topbar-right">
-          <button
-            className="icon-btn lang-btn"
-            onClick={() => setLang(lang === "en" ? "zh" : "en")}
-            title={t("lang.title")}
-            aria-label={t("lang.title")}
-          >
-            {lang === "en" ? "EN" : "中"}
+        <footer>
+          <button onClick={() => { setMobileNav(false); setHelpOpen(true); }}><Question />{t("action.help")}</button>
+          <button onClick={() => { setMobileNav(false); setSettingsOpen(true); }}><GearSix />{t("action.settings")}</button>
+        </footer>
+      </aside>
+      <section className="workspace">
+        <header className="topbar">
+          <button className="icon-btn" title={t("sidebar")} aria-label={t("sidebar")}
+            onClick={() => matchMedia("(max-width: 800px)").matches ? setMobileNav(true) : setCollapsed(!collapsed)}>
+            <SidebarSimple />
           </button>
-          <button
-            className="icon-btn"
-            onClick={() => setHelpOpen(true)}
-            title={t("action.help")}
-            aria-label={t("action.help.aria")}
-          >
-            ?
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => setSettingsOpen(true)}
-            title={t("action.settings")}
-            aria-label={t("action.settings.aria")}
-          >
-            ⚙
-          </button>
-          <button
-            className="theme-toggle"
-            onClick={() => setTheme((th) => (th === "dark" ? "light" : "dark"))}
-            title={theme === "dark" ? t("theme.toLight") : t("theme.toDark")}
-            aria-label={t("theme.aria")}
-          >
-            {theme === "dark" ? "☀" : "☾"}
-          </button>
-        </div>
-      </header>
-
-      {lens !== "worklog" && (
-      <div className="scope-bar">
-        <span className="topbar-label">{t("scope.label")}</span>
-        <div className="scope-switch scope-tabs" role="tablist" aria-label={t("scope.label")}>
-          {visibleScopes.map((s) => (
-            <button
-              key={s.id}
-              role="tab"
-              aria-selected={scope === s.id}
-              className={`scope-btn${scope === s.id ? " active" : ""}${
-                s.is_current && s.kind === "project" ? " current" : ""
-              }`}
-              onClick={() => changeScope(s.id)}
-              title={s.kind === "global" ? globalPath : s.root ?? s.dir}
-            >
-              <span className="scope-dot" />
-              <span className="scope-name">{s.kind === "global" ? t("scope.all") : s.name}</span>
-              <span className="scope-count">{s.turn_count}</span>
+          <span className="divider" />
+          <span className="crumb">{t("view." + lens)}</span>
+          {lens !== "worklog" && activeScope && <><CaretRight size={13} /><strong>{project}</strong></>}
+          <div className="utilities">
+            {scopes && <span className="backend">{local ? t("local") : scopes.embedding_backend}</span>}
+            <button className="icon-btn" onClick={refresh} aria-label={t("refresh")} title={t("refresh")}><ArrowClockwise /></button>
+            <button className="icon-btn lang" onClick={() => setLang(lang === "en" ? "zh" : "en")}
+              title={t("lang.title")} aria-label={t("lang.title")}>{lang === "en" ? "中" : "EN"}</button>
+            <button className="icon-btn" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              title={theme === "dark" ? t("theme.toLight") : t("theme.toDark")} aria-label={t("theme.aria")}>
+              {theme === "dark" ? <Sun /> : <Moon />}
             </button>
-          ))}
-        </div>
-      </div>
-      )}
+          </div>
+        </header>
+        {error && <div className="error">{error} <button className="link" onClick={reloadScopes}>{t("retry")}</button></div>}
+        {lens === "worklog" ? <WorklogView key={refreshKey} /> : activeScope ? (
+          <MemoryGrid key={scope + lens} scope={scope} lens={lens} project={project} local={local}
+            refreshKey={refreshKey} onSelect={setSelection} onCountsChanged={reloadScopes} />
+        ) : !error && <div className="empty">{t("loading")}</div>}
+      </section>
 
       <SettingsPanel
         open={settingsOpen}
@@ -185,24 +152,11 @@ export default function App() {
       />
       {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
 
-      {lens === "worklog" ? (
-        <WorklogView />
-      ) : (
-        <MemoryGrid
-          scope={scope}
-          lens={lens}
-          scopesReady={scopes !== null}
-          refreshKey={refreshKey}
-          selectedId={selectedId}
-          onSelect={setSelection}
-          onCountsChanged={reloadScopes}
-        />
-      )}
-
       {selection && (
         <Drawer onClose={() => setSelection(null)}>
           <MemoryDetail
             selection={selection}
+            summaryEnabled={Boolean(scopes?.summary_enabled)}
             scope={scope}
             onChanged={() => setRefreshKey((k) => k + 1)}
             onDeleted={() => {
@@ -232,8 +186,8 @@ function Drawer({ children, onClose }: { children: ReactNode; onClose: () => voi
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <aside className="drawer" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <button className="drawer-close" onClick={onClose} aria-label={t("close")}>
-          ×
+        <button autoFocus className="drawer-close" onClick={onClose} aria-label={t("close")}>
+          <X />
         </button>
         {children}
       </aside>

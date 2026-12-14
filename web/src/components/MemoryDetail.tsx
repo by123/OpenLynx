@@ -14,6 +14,7 @@ import { clip, fmtTs } from "../utils/format";
 import { useI18n } from "../i18n";
 
 interface Props {
+  summaryEnabled: boolean;
   selection: Selection;
   scope: Scope;
   onChanged: () => void;
@@ -29,13 +30,14 @@ function inferSummarySource(source: string | null | undefined, model: string | n
   return null;
 }
 
-export function MemoryDetail({ selection, scope, onChanged, onDeleted, onOpenMemory }: Props) {
+export function MemoryDetail({ selection, summaryEnabled, scope, onChanged, onDeleted, onOpenMemory }: Props) {
   return (
     <div className="detail-inner">
       {selection.kind === "memory" ? (
         <MemoryView
           key={selection.turn.id}
           turn={selection.turn}
+          summaryEnabled={summaryEnabled}
           scope={scope}
           onChanged={onChanged}
           onDeleted={onDeleted}
@@ -49,11 +51,13 @@ export function MemoryDetail({ selection, scope, onChanged, onDeleted, onOpenMem
 
 function MemoryView({
   turn,
+  summaryEnabled,
   scope,
   onChanged,
   onDeleted,
 }: {
   turn: Turn;
+  summaryEnabled: boolean;
   scope: Scope;
   onChanged: () => void;
   onDeleted: () => void;
@@ -61,6 +65,7 @@ function MemoryView({
   const { t } = useI18n();
   const [tags, setTags] = useState<TagAttachment[]>(turn.tags);
   const [newTag, setNewTag] = useState("");
+  const [copyLabel, setCopyLabel] = useState("copyReply");
   const [summary, setSummary] = useState<string | null>(turn.summary ?? null);
   const [summarySource, setSummarySource] = useState<string | null>(turn.summary_source ?? null);
   const [summaryModel, setSummaryModel] = useState<string | null>(turn.summary_model ?? null);
@@ -158,12 +163,21 @@ function MemoryView({
     <>
       <div className="detail-head">
         <div className="detail-title-ts">
+          {turn.host && <strong>{turn.host}</strong>}
           <span>{fmtTs(turn.ts)}</span>
           {typeof turn.score === "number" && <span className="score">score {turn.score.toFixed(3)}</span>}
           {typeof turn.retrieval_count === "number" && turn.retrieval_count > 0 && (
             <span className="entry-ref">{t("detail.retrievedTimes", { n: turn.retrieval_count })}</span>
           )}
         </div>
+        <button className="link copy" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(turn.assistant_msg);
+            setCopyLabel("copied");
+          } catch {
+            setCopyLabel("copyFailed");
+          }
+        }}>{t(copyLabel)}</button>
         <button className="danger" onClick={del} disabled={deleting}>
           {deleting ? (
             <>
@@ -176,19 +190,19 @@ function MemoryView({
         </button>
       </div>
 
-      <div className={`summary-block${summary ? "" : " empty"}`}>
+      {(summary || summaryEnabled) && <div className={`summary-block${summary ? "" : " empty"}`}>
         <div className="summary-head">
           <span className="summary-tag">{t("summary.label")}</span>
           {displaySource && <span className="summary-source">{t("summary.source", { s: displaySource })}</span>}
           {summaryModel && <span className="summary-model">{t("summary.model", { m: summaryModel })}</span>}
           <span className="summary-spacer" />
-          <button className="link" onClick={regenerate} disabled={summaryBusy}>
+          {summaryEnabled && <button className="link" onClick={regenerate} disabled={summaryBusy}>
             {summaryBusy ? t("summary.generating") : summary ? t("summary.regenerate") : t("summary.generate")}
-          </button>
+          </button>}
         </div>
         {summaryErr && <div className="error">{summaryErr}</div>}
         {summary ? <Markdown text={summary} /> : <div className="empty">{t("summary.empty")}</div>}
-      </div>
+      </div>}
 
       <div className="exchange">
         <div className="msg msg-user">

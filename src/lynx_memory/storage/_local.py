@@ -43,7 +43,8 @@ def _excerpt(text: str, terms: set[str], size: int) -> str:
 
 
 def search_local(
-    db, query: str, top_k: int, min_score: float, source: str = "both", cwd: str | None = None
+    db, query: str, top_k: int, min_score: float, source: str = "both", cwd: str | None = None,
+    *, filters: dict | None = None,
 ) -> list[dict]:
     """Reward rare terms and matches in the question. No schema or index changes."""
     terms = _terms(query)
@@ -70,9 +71,14 @@ def search_local(
             continue
         sql = f"SELECT id, ts, session_id, summary, {fields} FROM {table} WHERE deleted_at IS NULL"
         params = ()
+        if filters and kind == "turn":
+            from ._crud import turn_filter
+
+            where, params = turn_filter(**filters)
+            sql = f"SELECT id, ts, session_id, summary, {fields} FROM turns t WHERE {where}"
         if resume:
             sql += " AND cwd=? ORDER BY ts DESC LIMIT 2"
-            params = (cwd,)
+            params = (*params, cwd)
         for row in db.execute(sql, params):
             total += 1
             question = row["user_msg"]

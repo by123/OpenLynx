@@ -15,6 +15,38 @@ def _chunked(items: List[str], size: int) -> Iterator[List[str]]:
         yield items[i : i + size]
 
 
+# The transcript importers use distinct user message IDs. Older records
+# without an ID cannot reliably be attributed to a host.
+TURN_HOST = """CASE WHEN t.user_uuid LIKE 'agy-step-%:user' THEN 'Antigravity'
+                    WHEN t.user_uuid LIKE '%:user' THEN 'Codex'
+                    WHEN t.user_uuid IS NOT NULL THEN 'Claude Code'
+                    ELSE 'Unknown' END"""
+
+
+def turn_filter(query=None, tag=None, since=None, until=None, host=None, referenced=False):
+    """Shared by the gallery count, result page and local ranking."""
+    clauses = ["t.deleted_at IS NULL"]
+    params = []
+    if tag:
+        clauses.append("t.id IN (SELECT turn_id FROM turn_tags WHERE tag_name = ?)")
+        params.append(tag)
+    if query:
+        clauses.append("(t.user_msg LIKE ? OR t.assistant_msg LIKE ?)")
+        params.extend([f"%{query}%"] * 2)
+    if since is not None:
+        clauses.append("t.ts >= ?")
+        params.append(since)
+    if until is not None:
+        clauses.append("t.ts < ?")
+        params.append(until)
+    if host:
+        clauses.append(f"{TURN_HOST} = ?")
+        params.append(host)
+    if referenced:
+        clauses.append("t.id IN (SELECT turn_id FROM retrieval_hits)")
+    return " AND ".join(clauses), params
+
+
 class _CrudMixin:
     # ---------- sessions ----------
     def ensure_session(self, session_id: str, cwd: Optional[str] = None) -> None:
@@ -165,33 +197,19 @@ class _CrudMixin:
         tag: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        host: Optional[str] = None,
+        referenced: bool = False,
     ) -> List[Dict[str, Any]]:
+        where, params = turn_filter(query, tag, since, until, host, referenced)
+        order = "t.ts DESC, t.id"
+        if referenced:
+            order = "(SELECT COUNT(*) FROM retrieval_hits h WHERE h.turn_id=t.id) DESC, " + order
         sql = (
             "SELECT t.id, t.session_id, t.ts, t.cwd, t.user_msg, t.assistant_msg, "
-            "t.summary, t.summary_source, t.summary_model, t.summary_ts "
-            "FROM turns t"
+            f"t.summary, t.summary_source, t.summary_model, t.summary_ts, {TURN_HOST} AS host "
+            f"FROM turns t WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
         )
-        params: list = []
-        wheres: list = ["t.deleted_at IS NULL"]
-        if tag:
-            sql += " JOIN turn_tags tt ON tt.turn_id = t.id"
-            wheres.append("tt.tag_name = ?")
-            params.append(tag)
-        if query:
-            wheres.append("(t.user_msg LIKE ? OR t.assistant_msg LIKE ?)")
-            like = f"%{query}%"
-            params.extend([like, like])
-        if since is not None:
-            wheres.append("t.ts >= ?")
-            params.append(since)
-        if until is not None:
-            wheres.append("t.ts < ?")
-            params.append(until)
-        if wheres:
-            sql += " WHERE " + " AND ".join(wheres)
-        sql += " ORDER BY t.ts DESC LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
-        rows = [dict(r) for r in self.db.execute(sql, params).fetchall()]
+        rows = [dict(r) for r in self.db.execute(sql, [*params, limit, offset]).fetchall()]
         return self._attach_tags(rows)
 
     def count_turns(
@@ -200,26 +218,11 @@ class _CrudMixin:
         tag: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        host: Optional[str] = None,
+        referenced: bool = False,
     ) -> int:
-        sql = "SELECT COUNT(*) FROM turns t"
-        params: list = []
-        wheres: list = ["t.deleted_at IS NULL"]
-        if tag:
-            sql += " JOIN turn_tags tt ON tt.turn_id = t.id"
-            wheres.append("tt.tag_name = ?")
-            params.append(tag)
-        if query:
-            wheres.append("(t.user_msg LIKE ? OR t.assistant_msg LIKE ?)")
-            like = f"%{query}%"
-            params.extend([like, like])
-        if since is not None:
-            wheres.append("t.ts >= ?")
-            params.append(since)
-        if until is not None:
-            wheres.append("t.ts < ?")
-            params.append(until)
-        if wheres:
-            sql += " WHERE " + " AND ".join(wheres)
+        where, params = turn_filter(query, tag, since, until, host, referenced)
+        sql = f"SELECT COUNT(*) FROM turns t WHERE {where}"
         return int(self.db.execute(sql, params).fetchone()[0])
 
     def get_session_turns(self, session_id: str) -> List[Dict[str, Any]]:

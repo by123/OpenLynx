@@ -50,7 +50,14 @@ export interface TagAttachment {
   confidence?: number | null;
 }
 
+export interface Overview {
+  hosts: Record<string, number>;
+  sessions: number;
+  activity: Record<string, number>;
+}
+
 export interface Turn {
+  host?: string;
   id: string;
   session_id: string;
   ts: number;
@@ -127,6 +134,8 @@ export interface ScopeInfo {
 }
 
 export interface ScopesResponse {
+  embedding_backend: string;
+  summary_enabled: boolean;
   global_dir: string;
   cwd: string;
   /** Scope to select by default: the cwd's project id, or "global". */

@@ -58,6 +58,81 @@ class SqliteTurnCountTest(unittest.TestCase):
             self.assertEqual(web._sqlite_turn_count(Path(tmp)), 0)
 
 
+class WebReplicaTest(unittest.TestCase):
+    def test_current_replica_is_read_locally_but_writes_use_sync(self):
+        from contextlib import closing
+        from lynx_memory import web
+        from lynx_memory.storage._base import TARGET_SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "sync.json").write_text('{"url":"libsql://example.invalid","token":"test"}')
+            (home / "db").mkdir()
+            replica = home / "db/sync-memory.db"
+            with closing(sqlite3.connect(replica)) as db:
+                db.execute("CREATE TABLE _meta(key TEXT PRIMARY KEY, value INTEGER)")
+                db.execute("INSERT INTO _meta VALUES ('user_version', ?)", (TARGET_SCHEMA_VERSION,))
+                db.commit()
+            Path(str(replica) + ".synced").touch()
+
+            def offline(*args, **kwargs):
+                raise OSError("offline")
+
+            with mock.patch.object(web, "GLOBAL_DATA_DIR", home), mock.patch(
+                "lynx_memory.storage._libsql.connect_replica", side_effect=offline
+            ), mock.patch.dict("os.environ", OPENLYNX_SYNC_INTERVAL="60"):
+                with web._memory_for("global") as mem:
+                    self.assertEqual(mem.db.execute("SELECT COUNT(*) FROM _meta").fetchone()[0], 1)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        mem.db.execute("DELETE FROM _meta")
+                # A failed scheduled pull must not make existing memories
+                # disappear, or mark the pull as successful.
+                Path(str(replica) + ".synced").unlink()
+                with web._memory_for("global") as mem:
+                    self.assertEqual(mem.db.execute("SELECT COUNT(*) FROM _meta").fetchone()[0], 1)
+                self.assertFalse(Path(str(replica) + ".synced").exists())
+                with self.assertRaises(web.HTTPException) as unavailable:
+                    with web._memory_for("global", write=True):
+                        self.fail("must not write to a fallback database")
+                self.assertEqual(unavailable.exception.status_code, 503)
+                self.assertFalse((home / "db/memory.db").exists())
+
+    def test_requests_follow_a_refreshed_replica(self):
+        from contextlib import closing
+        from fastapi.testclient import TestClient
+        from lynx_memory import web
+        from lynx_memory.storage import SCHEMA
+        from lynx_memory.storage._base import TARGET_SCHEMA_VERSION
+
+        def connect(path, *args, **kwargs):
+            db = sqlite3.connect(path, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            return db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "sync.json").write_text('{"url":"libsql://example.invalid","token":"test"}')
+            (home / "db").mkdir()
+            replica = home / "db/sync-memory.db"
+            with mock.patch.object(web, "GLOBAL_DATA_DIR", home), mock.patch(
+                "lynx_memory.storage._libsql.connect_replica", side_effect=connect
+            ), TestClient(web.create_app()) as client:
+                for n in (1, 2):
+                    # A second process publishes a new snapshot at the same path.
+                    updated = replica.with_suffix(".new")
+                    with closing(sqlite3.connect(updated)) as db:
+                        db.executescript(SCHEMA)
+                        db.execute(f"PRAGMA user_version = {TARGET_SCHEMA_VERSION}")
+                        db.executemany(
+                            "INSERT INTO turns(id, session_id, ts, user_msg, assistant_msg) "
+                            "VALUES (?, ?, 100, 'hello', 'world')", [(i, i) for i in range(n)],
+                        )
+                        db.commit()
+                    updated.replace(replica)
+                    self.assertEqual(client.get("/api/turns?scope=global").json()["total"], n)
+                    self.assertEqual(client.get("/api/overview?scope=global").json()["sessions"], n)
+
+
 class WebOpenLynxHomeTest(unittest.TestCase):
     def test_settings_api_reads_and_writes_global_openlynx_env(self):
         with tempfile.TemporaryDirectory() as tmp:

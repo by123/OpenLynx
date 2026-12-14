@@ -231,6 +231,7 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
         sync_token: syncToken ?? undefined,
       };
       await api.putSettings(payload);
+      onProjectsChanged?.();
       setSettings((s) => ({
         ...s,
         openai_api_key_set: openaiKey ? openaiKey.trim().length > 0 : s.openai_api_key_set,
@@ -366,6 +367,9 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
                 </select>
               </div>
 
+              {settings.embedding_backend === "local" && (
+                <div className="settings-subsection-desc">{t("settings.localHint")}</div>
+              )}
               {settings.embedding_backend === "voyage" && (
                 <>
                   <div className="settings-row">

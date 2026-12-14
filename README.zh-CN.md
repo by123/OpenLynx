@@ -6,11 +6,11 @@
 
 [English README](./README.md)
 
-为 [Claude Code](https://claude.com/claude-code) 提供持久、语义化的长期记忆。
-对话会跨会话自动保存，每次你提交新消息时，最相关的历史片段会自动注入上下文——
-不需要特殊语法，也不用说"还记得 XX 吗"。
+OpenLynx 让 [Claude Code](https://claude.com/claude-code)、Codex 和 Antigravity
+共享长期记忆。安装对应的 hook 后，助手会保存对话，并在后续提问时收到相关片段。
+使用[本地检索](#本地检索)时，由当前助手判断哪些片段有用，无需另调模型。
 
-```
+```text
 你       : 明天天气好的话，我可以有哪些活动，比如遛狗
 Claude   : 结合你有蛋蛋（金色边牧）这个大运动量的伙伴，可以安排长距离散步、
            玩飞盘、城市绿道骑行带它跟跑…… 🐶
@@ -19,13 +19,13 @@ Claude   : 结合你有蛋蛋（金色边牧）这个大运动量的伙伴，可
 
 ## 工作原理
 
-三个 Claude Code [hooks](https://docs.claude.com/en/docs/claude-code/hooks) + 一个小 Python 服务：
+以 Claude Code 的 [hooks](https://docs.claude.com/en/docs/claude-code/hooks) 为例。
 
-| Hook               | 作用                                                                                |
-| ------------------ | ----------------------------------------------------------------------------------- |
-| `UserPromptSubmit` | 把你的 prompt 向量化，注入最相似的 K 条历史对话；命中的 turn 若已有摘要，注入**摘要**而非原文。 |
-| `Stop`             | 把本轮对话存入 SQLite + Chroma，并 detached fork 一个后台摘要进程（Claude `claude -p`，或 OpenAI / DeepSeek / Qwen）写这一轮的记忆笔记。 |
-| `SessionEnd`       | 分离出一个后台进程，为整段会话写一份会话笔记（结果、决策、踩坑、未闭环），同一会话只保留最新一份。 |
+| Hook | 作用 |
+| --- | --- |
+| `UserPromptSubmit` | 通过本地检索或向量检索选出相关记忆，注入当前会话。 |
+| `Stop` | 保存本轮对话。开启摘要时，后台任务会尝试生成本轮笔记。 |
+| `SessionEnd` | 开启摘要时，后台任务会尝试生成或更新会话笔记。 |
 
 在此之上，**[工作日志](#工作日志)**（`lynx-memory worklog`）把全部记录汇总成「每个项目 ×
 每一天到底做成了什么」，并为每个项目维护一张持续更新的项目卡——由定时任务每晚自动构建。
@@ -34,7 +34,7 @@ Claude   : 结合你有蛋蛋（金色边牧）这个大运动量的伙伴，可
 
 - **SQLite** — 原始对话、每轮摘要、会话级摘要的真实数据源。
 - **Chroma** — 本地向量索引（turns + 摘要）。
-- **Voyage AI** (`voyage-3.5`) — 文本向量化服务。
+- **Voyage AI**（默认）或 **OpenAI** 提供文本向量化服务。本地检索无需向量。
 - **Claude**（无头 Claude Code `claude -p`，用 `SUMMARY_BACKEND=claude` 显式开启——走你自己的 Claude 登录，无需 API key），或 **OpenAI**（`gpt-4o-mini`）、**DeepSeek**（`deepseek-chat`）、**Qwen**（`qwen-turbo`）— 负责各级摘要，任选其一即可。
 - **Turso / libSQL**（可选，默认关闭）— 开启[云端同步](#云端同步)后，SQLite 数据与向量会复制到你自己的远程数据库，实现跨电脑召回。
 
@@ -90,9 +90,9 @@ SUMMARY_ENABLED=0
 GOAL_GATING_ENABLED=0
 ```
 
-`lynx-memory recall "数据库 端口" --limit 5` 只读查询本机记录。默认按当前目录选择项目库或全局库，跨项目查询可以加 `--scope merged`。支持中文相邻双字、英文关键词和代码标识符。短句“继续”“上次呢”只取同一工作目录最近两轮。词义相近但用词不同的记录可能漏掉，可换关键词再查。
+`lynx-memory recall "数据库 端口" --limit 5` 只读查询本机记录。默认按当前目录选择项目库或全局库，加 `--scope merged` 可同时查询当前项目库和全局库。支持中文相邻双字、英文关键词和代码标识符。短句“继续”“上次呢”只取同一工作目录最近两轮。词义相近但用词不同的记录可能漏掉，可换关键词再查。
 
-本地模式按词项覆盖率和稀有程度排序，由当前会话判断相关性。候选片段会占用当前会话上下文。已有向量保留，新增记录不生成向量。查询不会写入检索历史或触发远程拉取，启用同步的库读取本地副本。原有对话保存与 Turso 同步设置仍然有效。单独配置的定时任务不受这些 hook 设置控制。
+本地模式按词项覆盖率和稀有程度排序，由当前会话判断相关性。候选片段会占用当前会话上下文。已有向量保留，新增记录不生成向量。本地 hook 召回和 `lynx-memory recall` 不会写入检索历史或触发远程拉取，启用同步的库读取本地副本。原有对话保存与 Turso 同步设置仍然有效。单独配置的定时任务不受这些 hook 设置控制。
 
 ## Codex CLI（跨宿主记忆）
 
@@ -297,50 +297,64 @@ lynx-memory daily --all --notify                   # 聚合全机所有库
 
 ## Web UI
 
-![OpenLynx Web UI](./docs/assets/web.png)
+运行 `lynx-memory web`，或在 Claude Code 中输入 `/lynx-memory-history`。
+默认会打开[本地记忆库](http://127.0.0.1:9527/)。端口已占用时，以终端打印的地址为准。
+用 `--port 8080` 指定其他端口，`--port 0` 自动选择空闲端口，`--no-open` 只启动服务。
+在启动服务的终端按 `Ctrl+C` 可停止服务。
 
-在 Claude Code 里输 `/lynx-memory-history`（或直接跑 `lynx-memory web`），会在
-`127.0.0.1` 启动一个 FastAPI + React 的本地服务并自动开浏览器。在页面里你可以：
+### 查找一段对话
 
-- 以**卡片画廊**浏览记忆；点任意卡片，在右侧**抽屉**里查看完整内容、摘要、标签和被调用记录。
-- 在 **记忆**（已存的 turn）、**检索记录**（记忆被后续提问调用的记录）与 **工作日志**（[工作日志](#工作日志)：按天日志、项目卡、未闭环，以及对工作项和知识的搜索）三个视角间切换。
-- 在 **项目级** 与 **全局** 之间一键切换。
-- **关键字**（SQL `LIKE`）或 **语义** 搜索（基于 Voyage 向量）、**按日期筛选**、按**标签**过滤，或按**最常被检索**排序。
-- 给单条 turn 打标签（如 `#work`、`#personal`），删除单条 turn（同时清掉 Chroma 里的向量）。
-- 自动生成**类型化标签**，区分 `user` / `project` / `module` / `custom`。
-- 卡片以**摘要**为主，可一键"重新生成"。
-- 切换界面语言——**默认英文**，可在顶栏一键切到**中文**。
-- 点击右上角 **⚙ 设置图标** 打开**设置面板**——左侧菜单分为 **向量检索**、**记忆注入**、**摘要生成**、**云端同步 (Turso)** 四个分区。可配置 API Key、摘要后端（OpenAI / DeepSeek / Qwen）、模型、Top-K、相似度阈值、召回范围。**云端同步**分区把两种情况分开：**全局库同步**（开关 + 全局数据库的地址与 token）和**自动创建项目库**（Turso API token + 组织 / 分组，供 `sync init` 使用）。保存后自动写入 `~/.openlynx/.env`。
+1. 在侧栏的**项目空间**选择一个库。**全局记忆**只包含全局库的记录。
+   要查某个项目，请选择对应目录。可以在**设置 → 记忆目录**中重新扫描或隐藏目录。
+2. 选择 **Codex**、**Antigravity** 或 **Claude Code** 筛选来源。
+   点击热力图中有记录的日期，或使用日期和标签筛选。热力图统计整个所选库。
+3. 按 `⌘K` 或 `Ctrl+K` 聚焦搜索框，输入关键词后按回车。
+   例如，要找 Codex 保存的 hook 修复记录，可以选择 **Codex**，输入 `SessionEnd`。
+4. 切换网格或列表视图，点开记忆查看完整对话、复制回复或编辑标签。
+   启用摘要后可以在详情中重新生成摘要。单条和批量删除都会将记录标记为已删除。
 
-### 使用方式
+| 搜索方式 | 适用场景 |
+| --- | --- |
+| 关键词 | 在提问和回复中匹配原文，适合查找报错、文件名和标识符。 |
+| 相关性 | 本地模式下按词项匹配程度排序。先应用来源、日期和标签筛选，最多显示 30 条结果。 |
+| 语义 | 使用 Voyage 或 OpenAI 向量后端时可选。查询文本会发给配置的服务商。 |
+
+在侧栏**设置 → 记忆检索**选择**本地关键词（无需 API）**可启用相关性搜索。
+检索、注入、摘要和同步配置保存到 `~/.openlynx/.env`。
+要同时关闭 hook 的摘要和目标判定，请参见[本地检索](#本地检索)。
+
+**检索记录**展示已保存的历史命中。本地只读召回不会新增记录，“最常被检索”也只统计已有记录。
+**[工作日志](#工作日志)**可按天或项目浏览工作项、知识和未闭环事项。
+首次打开默认使用中文，顶栏可切换语言和明暗主题，浏览器会保留偏好。
+
+### 全局记忆返回 HTTP 500 时怎么办
+
+如果启用了 Turso 同步，旧版网页服务可能在 hook 更新副本后继续使用旧连接。
+此时列表和统计接口可能报告 `database disk image is malformed`。
+新版服务为每个请求重新打开副本。刷新失败时，仍可只读浏览已有且表结构兼容的副本。
+写入需要同步连接可用。
+
+更新后停止旧的网页服务，重新运行 `lynx-memory web`，再刷新页面。
+在另一个终端检查列表和统计接口。按实际端口替换 `9527`。
+以下命令只打印 HTTP 状态码，正常时两项均为 `HTTP 200`。
 
 ```bash
-# 默认 —— 监听 http://127.0.0.1:9527 并自动开浏览器
-lynx-memory web
-
-# 换端口
-lynx-memory web --port 8080
-
-# 让系统挑一个空闲端口
-lynx-memory web --port 0
-
-# 不自动开浏览器（headless / SSH 场景）
-lynx-memory web --no-open
+curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' 'http://127.0.0.1:9527/api/turns?scope=global&page_size=1'
+curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' 'http://127.0.0.1:9527/api/overview?scope=global'
 ```
 
-UI 上的操作直接落库：
+若仍报错，先备份整个 `~/.openlynx/db/`，保留副本及其配套文件。
+在备份上只读检查数据库完整性。不要仅凭这条报错删除或重建副本。
 
-| 操作             | 实际写入                                                             |
-| ---------------- | ------------------------------------------------------------------- |
-| **删除 turn**    | 同步删 SQLite 的 `turns` / `turn_tags` 行 + Chroma 向量。            |
-| **加标签**       | 写入 SQLite 的 `tags`（不存在则新建）和 `turn_tags`。               |
-| **移除标签**     | 删 `turn_tags`；如果该标签没人用了，再清 `tags` 里的孤立行。        |
-| **关键字搜索**   | SQL `LIKE` 直查 `user_msg` / `assistant_msg`，不调用 embedding 接口。|
-| **语义搜索**     | 调一次 Voyage 算 query 向量，再从 Chroma 取 top-K。                 |
-| **按日期筛选**   | 按 turn 时间戳做 SQL 过滤（`ts >= 当天起 AND ts < 次日`），不调用 embedding 接口。 |
-| **重新生成摘要** | 调一次 API（取决于 `SUMMARY_BACKEND`），把 `summary` / `summary_model` / `summary_ts` 写回 `turns`。 |
+### 从源码更新网页
 
-服务只监听 `127.0.0.1`，按 `Ctrl+C` 关闭。
+更新前端依赖或界面后，在仓库根目录重新构建并启动服务。
+
+```bash
+npm --prefix web ci
+npm --prefix web run build
+lynx-memory web
+```
 
 ### 标签类型
 
@@ -383,9 +397,9 @@ lynx-memory init-project
 
 ## 云端同步
 
-把记忆存到云端，在任意电脑上召回。OpenLynx 使用 [Turso](https://turso.tech)
-（libSQL）的**嵌入式副本**：读写命中本地的 SQLite 文件，变更在后台同步到远程
-数据库——本地优先，且无需你自己跑任何服务。
+OpenLynx 使用 [Turso](https://turso.tech) 的 libSQL 嵌入式副本实现跨设备召回。
+启用同步后，网页从本地 `db/sync-memory.db` 读取记忆，按配置的间隔尝试拉取更新。
+网页写入通过同步连接提交到远端主库。
 
 每个项目有**独立**数据库，全局库也单独一个，历史互不混淆。项目的稳定身份从其
 **git remote** 派生，因此同一个仓库在两台电脑上会映射到同一个数据库；没有 remote
@@ -421,9 +435,10 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 
 | 变量                | 默认值                        | 用途                              |
 | ------------------- | ----------------------------- | --------------------------------- |
-| `VOYAGE_API_KEY`    | —                             | 必填，向量化用                    |
+| `EMBEDDING_BACKEND` | `voyage` | 可选 `local`、`voyage` 或 `openai`。本地检索无需 API 密钥。 |
+| `VOYAGE_API_KEY` | — | 仅使用 Voyage 向量后端时需要。 |
 | `TOP_K`             | `5`                           | 每次注入的最多记忆条数            |
-| `MIN_SCORE`         | `0.7`                         | 相似度下限（0–1）                 |
+| `MIN_SCORE`         | `0.7`                         | 召回分数下限（0–1）                 |
 | `SUMMARY_ENABLED`   | `1`                           | 设为 `0`/`false` 关闭每轮摘要     |
 | `SUMMARY_BACKEND`   | `auto`                        | `auto`：按 OpenAI → DeepSeek → Qwen 顺序用第一个配了 key 的后端；可强制 `claude`、`openai`、`deepseek` 或 `qwen`。强制后不会回落到其他后端 |
 | `CLAUDE_MODEL`      | `sonnet`                      | `claude` 后端：工作日志单元、项目卡、会话笔记 |
@@ -438,7 +453,7 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 | `WORKLOG_EXCLUDE`   | —                             | 逗号分隔的项目路径 glob，命中的不进工作日志 |
 | `WORKLOG_INJECT_BRIEF` | `1`                        | 会话第一条提问时注入项目卡        |
 | `WORKLOG_LANG`      | 自动                          | 导出 Markdown 的标签语言 `zh` / `en` |
-| `OPENAI_API_KEY`    | —                             | `SUMMARY_BACKEND=openai` 时必填   |
+| `OPENAI_API_KEY`    | —                             | 使用 OpenAI 生成摘要或向量时需要   |
 | `OPENAI_MODEL`      | `gpt-4o-mini`                 | OpenAI 摘要用的模型               |
 | `OPENAI_BASE_URL`   | `https://api.openai.com/v1`   | 兼容 OpenAI 协议的自定义端点      |
 | `DEEPSEEK_API_KEY`  | —                             | `SUMMARY_BACKEND=deepseek` 时必填 |
@@ -454,7 +469,7 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 | `OPENLYNX_SYNC_URL` | —                             | **全局**库 Turso 数据库的 libSQL 地址 |
 | `OPENLYNX_SYNC_TOKEN` | —                           | 全局库数据库的鉴权 token          |
 | `OPENLYNX_SYNC_ENABLED` | `0`                       | 设为 `1` 开启全局库同步           |
-| `OPENLYNX_SYNC_INTERVAL` | `60`                     | 后台副本同步的最小间隔（秒）      |
+| `OPENLYNX_SYNC_INTERVAL` | `60`                     | 打开副本时两次拉取的最小间隔（秒）      |
 
 「云端同步」「目标」「工作日志」与「每日日报」的专属环境变量见对应章节。
 
@@ -484,12 +499,11 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
 
 ## 隐私说明
 
-- 所有数据保存在你本机的 `~/.openlynx/`。
-- 使用默认向量后端时，外部请求包括 **Voyage AI**（embedding，包含你的 prompt 文本）；**OpenAI**、**DeepSeek** 或 **Qwen** 用于每轮和会话级摘要（需配置 API Key，可通过 `.env` 或 Web UI ⚙ 设置面板配置）。
-- 不想让每轮内容被发去做摘要的话，设 `SUMMARY_ENABLED=0`。
-- **云端同步默认关闭。** 一旦开启，你的记忆（turn、摘要、标签和向量 embedding）会
-  上传到**你自己的** Turso 数据库；保持关闭即可让一切只留在本地。
-- 想加密静态数据的话，把 `LYNX_MEMORY_DIR` 指向一个加密卷即可。
+- 全局记忆默认保存在 `~/.openlynx/`，项目记忆保存在项目的 `.lynx-memory/`。
+- [本地检索](#本地检索)不调用向量服务。注入的片段会进入当前助手的上下文。
+  使用远程向量或摘要服务时，相应文本会发给配置的服务商。
+- [云端同步](#云端同步)默认关闭。启用后，记忆、摘要、标签和已有向量会同步到你配置的 Turso 数据库。
+- 如需静态加密，可将 `LYNX_MEMORY_DIR` 指向已加密的卷。
 
 ## Roadmap
 
@@ -499,7 +513,7 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
 - [x] **Codex CLI** — 已通过 hooks 接入，与 Claude Code 共用同一套存储；使用 `lynx-memory init --target codex`（或 `--target all`）。详见上文「Codex CLI（跨宿主记忆）」一节。
 
 - [x] **本地 Web UI 记忆浏览器**
-  基于 FastAPI + React 的本地可视化界面，支持翻页浏览、关键字 / 语义搜索、单条删除、打标签（如 `#work` `#personal`）等操作。通过 `/lynx-memory-history`（或 `lynx-memory web`）打开，页面同时展示项目级与全局历史，可一键切换。
+  在 [Web UI](#web-ui) 中切换记忆库、按助手和日期筛选、搜索、编辑标签或批量删除。
 
 - [x] **目标与每日日报** — 设置按 scope 的目标来 gating 存储、聚焦摘要；`lynx-memory daily` 生成当天日报（单项目或 `--all` 全机聚合），并可推送到手机。
 
@@ -529,6 +543,7 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
 
 完整历史见 [GitHub Releases](https://github.com/by123/OpenLynx/releases)。
 
+- **未发布** — 新版记忆库支持按助手筛选、日期热力图和本地相关性搜索。修复同步副本更新后，旧连接导致全局记忆列表和统计接口返回 HTTP 500 的问题。
 - **0.8.1** — **用量上限**（`CLAUDE_USAGE_CAP`，默认只看 `five_hour` 窗口）：从每次 `claude -p` 调用读取套餐用量，达到上限即停止调用、直到窗口重置。**裁剪无效信息**（`PRUNE_NO_VALUE=1` / `resummarize --prune`）：被判为无价值的 turn 软删除并记录，`lynx-memory restore-pruned` 可撤销。新增 `lynx-memory resummarize`：用当前后端重写所有逐轮笔记与会话笔记（并发、可续跑、分批单次提交；会话笔记原地更新并去重，按限速重算向量）。逐轮笔记现在会保留长回复的结尾。
 - **0.8.0** — **工作日志**（`lynx-memory worklog`）：把所有记忆库的历史由 Claude 总结成「项目 × 天」单元（带诚实状态的工作项、可复用知识、证据）和持续更新的项目卡；`backfill` 回填全部历史，按输入指纹增量运行，可断点续跑，单事务写入；导出 Markdown/JSON；Web UI 新增 **工作日志** 视图；会话第一条提问注入项目简报。新增 **`claude` 总结后端**（无头 `claude -p`，需显式开启），用于每轮笔记、会话笔记和目标判定（判定挪到后台进程）。**`lynx-memory schedule`** 安装每晚任务（launchd / cron），自动补跑。可靠性：后台进程调 LLM 时不再占用副本锁；`lynx-memory sync reconcile`（以及每次工作日志运行）把滞留在本地兜底库的行合并回同步副本；记忆库发现能识别只有副本的库。质量：总结前清洗 CLAUDE.md 注入、skill 正文、task-notification 等噪音，这类消息也不再触发召回；笔记改用带类型的格式（`[decision]`、`[pitfall]`、`[todo]` …）；每个会话只保留一份会话笔记，且取材于回复结尾的结论而不是开头。
 - **0.7.2** — libSQL 副本的跨进程锁；批量操作改为集合式写入。

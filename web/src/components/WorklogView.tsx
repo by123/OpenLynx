@@ -1,3 +1,4 @@
+import { CheckCircle, ChatCircleText, Flask, NotePencil, Prohibit, Trash, type Icon } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { api } from "../api";
@@ -7,18 +8,17 @@ import { useI18n } from "../i18n";
 
 type Tab = "days" | "projects" | "loops";
 
-const STATUS_ICON: Record<string, string> = {
-  done: "✅",
-  "done-unverified": "🧪",
-  uncommitted: "📝",
-  "discussed-only": "💬",
-  abandoned: "🗑️",
+const STATUS_ICON: Record<string, Icon> = {
+  done: CheckCircle,
+  "done-unverified": Flask,
+  uncommitted: NotePencil,
+  "discussed-only": ChatCircleText,
+  abandoned: Trash,
 };
 
-function statusIcon(s?: string | null): string {
-  if (!s) return "";
-  if (s.startsWith("blocked")) return "⛔";
-  return STATUS_ICON[s] ?? "•";
+function StatusIcon({ status }: { status: string }) {
+  const Icon = status.startsWith("blocked") ? Prohibit : STATUS_ICON[status];
+  return Icon ? <Icon size={15} aria-hidden /> : null;
 }
 
 function weekday(day: string, lang: string): string {
@@ -210,7 +210,7 @@ export function WorklogView() {
                 <span className="worklog-hit-meta">
                   {r.day} · {r.project_name ?? r.project_key} ·{" "}
                   {r.kind === "fact" ? `${t("wl.fact")}/${r.type ?? ""}` : `${t("wl.work")}/${r.type ?? ""}`}
-                  {r.status ? ` · ${statusIcon(r.status)} ${r.status}` : ""}
+                  {r.status && <> · <StatusIcon status={r.status} /> {r.status}</>}
                 </span>
                 {r.title && <strong>{r.title}</strong>}
                 <span>{r.text}</span>

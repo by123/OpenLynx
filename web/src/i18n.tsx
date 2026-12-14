@@ -8,7 +8,7 @@ type Entry = { en: string; zh: string };
 const D: Record<string, Entry> = {
   // ── top bar ──
   "brand.sub": { en: "Local memory", zh: "本地记忆库" },
-  "view.memory": { en: "Memory", zh: "记忆" },
+  "view.memory": { en: "Memory", zh: "记忆库" },
   "view.retrieval": { en: "Retrievals", zh: "检索记录" },
   "view.memory.title": { en: "Every turn the assistant remembers", zh: "助手记住的每一轮对话" },
   "view.retrieval.title": { en: "When the assistant recalled past memories", zh: "助手调用历史记忆的记录" },
@@ -37,7 +37,7 @@ const D: Record<string, Entry> = {
   "wl.work": { en: "work", zh: "工作" },
   "scope.label": { en: "Scope", zh: "范围" },
   "scope.project": { en: "Project", zh: "本项目" },
-  "scope.all": { en: "All projects", zh: "全部项目" },
+  "scope.all": { en: "Global memory", zh: "全局记忆" },
   "action.help": { en: "Help", zh: "使用说明" },
   "action.help.aria": { en: "Open help", zh: "打开使用说明" },
   "action.settings": { en: "Settings", zh: "设置" },
@@ -145,36 +145,54 @@ const D: Record<string, Entry> = {
   "help.title": { en: "Help", zh: "使用说明" },
   "help.what.dt": { en: "What is this", zh: "这是什么" },
   "help.what.dd": {
-    en: "Openlynx is your coding assistant's local memory. Every turn is remembered, and relevant new prompts recall it automatically.",
-    zh: "Openlynx 是编程助手的本地记忆库。每一轮对话会被记住，之后相关的新提问会自动调用这些记忆。",
+    en: "OpenLynx is your coding assistant's local memory. Every turn is remembered, and relevant new prompts recall it automatically.",
+    zh: "OpenLynx 是编程助手的本地记忆库。每一轮对话会被记住，之后相关的新提问会自动调用这些记忆。",
   },
-  "help.lens.dt": { en: "Memory / Retrievals", zh: "记忆 / 检索记录" },
+  "help.lens.dt": { en: "Retrieval history", zh: "检索记录" },
   "help.lens.dd": {
-    en: "Switch lens at the top. Memory is what was stored; Retrievals is when it was used.",
-    zh: "左上切换视角。记忆是存了什么；检索记录是用了什么。",
+    en: "See which memories were used in previous recalls. Local read-only searches do not add entries.",
+    zh: "查看历史检索命中过哪些记忆。本地只读检索不会新增记录。",
   },
-  "help.layout.dt": { en: "Browse + detail", zh: "浏览 + 详情" },
+  "help.layout.dt": { en: "Browse", zh: "浏览" },
   "help.layout.dd": {
-    en: "Cards are a quick index. Click any card to open its full content, summary, tags and retrieval history in a drawer.",
-    zh: "卡片是快速索引，点任意一张在抽屉里看完整内容、摘要、标签和调用情况。",
+    en: "Pick an assistant or an active day on the calendar. Open a memory to read the conversation and edit tags.",
+    zh: "按助手筛选，或点击热力图中有记录的日期。打开记忆可查看完整对话、编辑标签。",
   },
-  "help.scope.dt": { en: "Project tabs", zh: "项目标签" },
+  "help.scope.dt": { en: "Projects", zh: "项目空间" },
   "help.scope.dd": {
-    en: "The top bar has one tab per memory directory found on this machine, plus All projects (the global store). Manage which tabs show — and rescan — under Settings → Memory directories.",
-    zh: "顶部为本机发现的每个记忆目录各显示一个标签，外加「全部项目」（全局库）。在 设置 → 记忆目录 里可管理显示哪些标签并重新扫描。",
+    en: "Choose a store in the sidebar. Global memory is separate from project stores. Manage directories in Settings.",
+    zh: "从侧栏选择记忆库。全局记忆与各项目分开存储，可在设置中重新扫描或隐藏目录。",
   },
-  "help.search.dt": { en: "Keyword / Semantic", zh: "关键词 / 语义" },
+  "help.search.dt": { en: "Search", zh: "搜索" },
   "help.search.dd": {
-    en: "Keyword matches text exactly; Semantic finds by meaning (needs an API key in Settings).",
-    zh: "关键词精确匹配文字；语义按意思相近查找（需在设置里配置 API key）。",
+    en: "Press ⌘K or Ctrl+K to search. Keyword matches text. Relevance ranks local matches without a model. Remote semantic search requires a configured provider.",
+    zh: "按 ⌘K 或 Ctrl+K 搜索，回车提交。关键词匹配原文，相关性在本机对匹配结果排序，无需调用模型。远程语义搜索需配置服务商。",
   },
+  "sidebar": { en: "Toggle sidebar", zh: "切换侧栏" },
+  "projects": { en: "Projects", zh: "项目空间" },
+  "refresh": { en: "Refresh", zh: "刷新" },
+  "retry": { en: "Retry", zh: "重试" },
+  "local": { en: "Local search", zh: "本地检索" },
+  "ranked": { en: "Relevance", zh: "相关性" },
+  "sessions": { en: "{n} sessions", zh: "{n} 个会话" },
+  "activity": { en: "Daily memories", zh: "每日记忆数量" },
+  "allHosts": { en: "All memories", zh: "全部记忆" },
+  "date": { en: "Date", zh: "日期" },
+  "tags": { en: "Tags", zh: "标签" },
+  "recent": { en: "Latest", zh: "最新优先" },
+  "localHistory": { en: "Local search is read-only. Only earlier retrievals are shown.", zh: "本地检索为只读模式，这里仅显示已有的检索记录。" },
+  "noTags": { en: "No tags yet", zh: "暂无标签" },
+  "copyReply": { en: "Copy reply", zh: "复制回复" },
+  "copied": { en: "Copied", zh: "已复制" },
+  "copyFailed": { en: "Copy failed", zh: "复制失败" },
+  "topMatches": { en: "Up to 30 matches", zh: "最多显示 30 条相关结果" },
 
   // ── settings ──
   "settings.title": { en: "Settings", zh: "设置" },
   "settings.sec.projects": { en: "Memory directories", zh: "记忆目录" },
   "settings.projects.desc": {
-    en: "Every OpenLynx memory directory found on this machine shows up as a tab. Hide the ones you don't want to see — they stay on disk and can be shown again anytime.",
-    zh: "本机发现的每个 OpenLynx 记忆目录都会显示为一个标签页。把不想看的隐藏起来即可——数据仍保留在磁盘上，随时可以再次显示。",
+    en: "Choose which memory directories appear in the sidebar. Hidden directories stay on disk.",
+    zh: "选择在侧栏显示的记忆目录。隐藏目录后，数据仍保留在磁盘上，可随时恢复显示。",
   },
   "settings.projects.found": { en: "{n} project directories", zh: "发现 {n} 个项目目录" },
   "settings.projects.rescan": { en: "Rescan", zh: "重新扫描" },
@@ -194,6 +212,10 @@ const D: Record<string, Entry> = {
   "settings.backend": { en: "Provider", zh: "服务商" },
   "settings.backend.hint.embed": { en: "How to find relevant memories", zh: "查找相关记忆的方式" },
   "settings.backend.hint.summary": { en: "API provider for summaries", zh: "生成摘要使用的 API 服务" },
+  "settings.localHint": {
+    en: "Search runs on this device. Your current assistant decides which matches matter without a separate model request.",
+    zh: "在本机检索候选记忆，由当前助手判断相关性，无需额外调用模型。",
+  },
   "settings.voyageModel": { en: "Voyage model", zh: "Voyage 模型" },
   "settings.openaiEmbedModel": { en: "OpenAI embedding model", zh: "OpenAI 嵌入模型" },
   "settings.warn.voyage": {
@@ -207,8 +229,8 @@ const D: Record<string, Entry> = {
   "settings.minScore.hint": { en: "Similarity threshold; below it nothing is injected (0–1)", zh: "相似度阈值，低于此值不注入（0–1）" },
   "settings.retrScope": { en: "Retrieval scope", zh: "检索范围" },
   "settings.retrScope.hint": { en: "Which memory store to search", zh: "从哪个记忆库检索" },
-  "settings.scope.auto": { en: "auto (project → all projects)", zh: "自动（本项目 → 全部项目）" },
-  "settings.scope.global": { en: "all projects only", zh: "仅全部项目" },
+  "settings.scope.auto": { en: "auto (project → global memory)", zh: "自动（本项目 → 全局记忆）" },
+  "settings.scope.global": { en: "global memory only", zh: "仅全局记忆" },
   "settings.scope.project": { en: "this project only", zh: "仅本项目" },
   "settings.enableSummary": { en: "Enable summarization", zh: "开启摘要" },
   "settings.enableSummary.hint": { en: "Generate a compact summary after each turn", zh: "每轮对话后自动生成一条精简摘要" },
@@ -274,7 +296,7 @@ const Ctx = createContext<I18nValue | null>(null);
 export function LangProvider({ children }: { children: ReactNode }) {
   const [lang, setLang] = useState<Lang>(() => {
     const s = typeof localStorage !== "undefined" ? localStorage.getItem("cm-lang") : null;
-    return s === "zh" || s === "en" ? s : "en";
+    return s === "zh" || s === "en" ? s : "zh";
   });
 
   useEffect(() => {

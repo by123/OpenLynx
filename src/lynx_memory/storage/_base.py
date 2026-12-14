@@ -365,6 +365,30 @@ def resolve_sync(data_dir: Path) -> "tuple[str, str, bool]":
     return "", "", False
 
 
+def _read_replica(replica: Path):
+    """Use a fresh read-only connection while holding the replica lock.
+
+    Only current schemas qualify. Bootstrap and migrations need a real
+    libSQL client because all writes must go through the remote primary.
+    """
+    from ._libsql import LibsqlConnection
+
+    db = sqlite3.connect(replica.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # libSQL stores schema version in _meta rather than SQLite's header.
+        conn = LibsqlConnection(db)
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= TARGET_SCHEMA_VERSION:
+            return conn
+    except sqlite3.OperationalError:
+        # A replica created before _meta needs normal initialization.
+        pass
+    except Exception:
+        db.close()
+        raise
+    db.close()
+    return None
+
+
 class _MemoryBase:
     def __init__(
         self,
@@ -372,6 +396,7 @@ class _MemoryBase:
         *,
         hold_replica_lock: bool = True,
         strict_sync: bool = False,
+        read_only_replica: bool = False,
         lock_timeout: Optional[float] = None,
     ) -> None:
         self.data_dir = data_dir or GLOBAL_DATA_DIR
@@ -396,7 +421,7 @@ class _MemoryBase:
         self._lock_timeout = lock_timeout
         self._replica_lock_fd = None
 
-        self.synced, init_schema = self._open_db()
+        self.synced, init_schema = self._open_db(read_only_replica=read_only_replica)
         if init_schema:
             self.db.executescript(SCHEMA)
             if self.synced:
@@ -444,7 +469,7 @@ class _MemoryBase:
                 "summaries", embedding_function=None, metadata={"hnsw:space": "cosine"}
             )
 
-    def _open_db(self) -> "tuple[bool, bool]":
+    def _open_db(self, *, read_only_replica: bool = False) -> "tuple[bool, bool]":
         """Open self.db. Returns (synced, init_schema).
 
         `synced` is True when self.db is a libSQL embedded replica. `init_schema`
@@ -472,14 +497,6 @@ class _MemoryBase:
 
                 replica = self.db_path.with_name("sync-" + self.db_path.name)
                 sentinel = replica.with_name(replica.name + ".synced")
-                first_time = not replica.exists()
-                try:
-                    interval = float(os.environ.get("OPENLYNX_SYNC_INTERVAL", "60") or 60)
-                except ValueError:
-                    interval = 60.0
-                stale = (not sentinel.exists()) or (time.time() - sentinel.stat().st_mtime >= interval)
-                do_sync = first_time or stale
-
                 # Serialize replica access across processes (see
                 # _acquire_replica_lock). Bounded wait, then degrade to local
                 # sqlite rather than block a latency-sensitive hook forever.
@@ -498,7 +515,35 @@ class _MemoryBase:
                     )
                     raise TimeoutError("replica lock contended")
 
-                self.db = connect_replica(str(replica), sync_url, sync_token, do_sync=do_sync)
+                # A concurrent request may have initialized or pulled the
+                # replica while we waited. Recheck only after taking the lock.
+                first_time = not replica.exists()
+                try:
+                    interval = float(os.environ.get("OPENLYNX_SYNC_INTERVAL", "60") or 60)
+                except ValueError:
+                    interval = 60.0
+                stale = (not sentinel.exists()) or (time.time() - sentinel.stat().st_mtime >= interval)
+                do_sync = first_time or stale
+
+                if read_only_replica and not do_sync:
+                    snapshot = _read_replica(replica)
+                    if snapshot is not None:
+                        self.db = snapshot
+                        return True, False
+
+                try:
+                    self.db = connect_replica(str(replica), sync_url, sync_token, do_sync=do_sync)
+                except Exception:
+                    if not (read_only_replica and stale and not first_time):
+                        raise
+                    # Offline browsing may use the last successfully synced
+                    # snapshot. Never redirect writes or advance the sentinel.
+                    snapshot = _read_replica(replica)
+                    if snapshot is None:
+                        raise
+                    logger.warning("Replica refresh failed; reading the last local snapshot")
+                    self.db = snapshot
+                    return True, False
                 if do_sync:
                     sentinel.touch()
                 return True, first_time
