@@ -39,22 +39,8 @@ const BACKEND_BASE_URLS: Record<string, string> = {
   qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
 };
 
-const OPENAI_EMBEDDING_MODELS = [
-  { value: "text-embedding-3-large", label: "text-embedding-3-large  ★ higher accuracy" },
-  { value: "text-embedding-3-small", label: "text-embedding-3-small  · fast · low cost" },
-];
-
-const VOYAGE_MODELS = [
-  { value: "voyage-3.5",      label: "voyage-3.5  ★ latest · general purpose" },
-  { value: "voyage-3.5-lite", label: "voyage-3.5-lite  · fast · low cost" },
-  { value: "voyage-3",        label: "voyage-3  · previous generation" },
-  { value: "voyage-3-lite",   label: "voyage-3-lite  · lightweight" },
-  { value: "voyage-code-3",   label: "voyage-code-3  · optimized for code" },
-];
-
 const NAV: { id: string; label: string }[] = [
   { id: "projects", label: "settings.sec.projects" },
-  { id: "embeddings", label: "settings.sec.embeddings" },
   { id: "injection", label: "settings.sec.injection" },
   { id: "summarization", label: "settings.sec.summarization" },
   { id: "sync", label: "settings.sec.sync" },
@@ -67,16 +53,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   scope: "auto",
   summary_backend: "openai",
   openai_api_key_set: false,
-  voyage_api_key_set: false,
   deepseek_api_key_set: false,
   qwen_api_key_set: false,
   openai_model: "gpt-5.4-nano",
   openai_base_url: "",
   deepseek_model: "deepseek-chat",
   qwen_model: "qwen-turbo",
-  embedding_backend: "voyage",
-  openai_embedding_model: "text-embedding-3-large",
-  voyage_model: "voyage-3.5",
   sync_enabled: false,
   turso_org: "",
   turso_group: "default",
@@ -143,7 +125,6 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
   const [projectScopes, setProjectScopes] = useState<ScopeInfo[]>([]);
   const [scanning, setScanning] = useState(false);
   const [openaiKey, setOpenaiKey] = useState<string | null>(null);
-  const [voyageKey, setVoyageKey] = useState<string | null>(null);
   const [deepseekKey, setDeepseekKey] = useState<string | null>(null);
   const [qwenKey, setQwenKey] = useState<string | null>(null);
   const [tursoToken, setTursoToken] = useState<string | null>(null);
@@ -152,7 +133,7 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [active, setActive] = useState<string>("embeddings");
+  const [active, setActive] = useState<string>("injection");
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -161,7 +142,6 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
     setError(null);
     setSaved(false);
     setOpenaiKey(null);
-    setVoyageKey(null);
     setDeepseekKey(null);
     setQwenKey(null);
     setTursoToken(null);
@@ -171,7 +151,6 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
       .then((s) => {
         setSettings(s);
         setOpenaiKey(s.openai_api_key_value ?? null);
-        setVoyageKey(s.voyage_api_key_value ?? null);
         setDeepseekKey(s.deepseek_api_key_value ?? null);
         setQwenKey(s.qwen_api_key_value ?? null);
         setTursoToken(s.turso_api_token_value || null);
@@ -224,7 +203,6 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
       const payload: AppSettings = {
         ...settings,
         openai_api_key: openaiKey ?? undefined,
-        voyage_api_key: voyageKey ?? undefined,
         deepseek_api_key: deepseekKey ?? undefined,
         qwen_api_key: qwenKey ?? undefined,
         turso_api_token: tursoToken ?? undefined,
@@ -235,7 +213,6 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
       setSettings((s) => ({
         ...s,
         openai_api_key_set: openaiKey ? openaiKey.trim().length > 0 : s.openai_api_key_set,
-        voyage_api_key_set: voyageKey ? voyageKey.trim().length > 0 : s.voyage_api_key_set,
         deepseek_api_key_set: deepseekKey ? deepseekKey.trim().length > 0 : s.deepseek_api_key_set,
         qwen_api_key_set: qwenKey ? qwenKey.trim().length > 0 : s.qwen_api_key_set,
         turso_api_token_set: tursoToken ? tursoToken.trim().length > 0 : s.turso_api_token_set,
@@ -346,96 +323,11 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
             </section>
             )}
 
-            {/* ── Embeddings ── */}
-            {active === "embeddings" && (
-            <section className="settings-section">
-              <div className="settings-section-title">{t("settings.sec.embeddings")}</div>
-
-              <div className="settings-row">
-                <div className="settings-label">
-                  <span>{t("settings.backend")}</span>
-                  <span className="settings-hint">{t("settings.backend.hint.embed")}</span>
-                </div>
-                <select
-                  className="settings-select"
-                  value={settings.embedding_backend}
-                  onChange={(e) => setSettings((s) => ({ ...s, embedding_backend: e.target.value }))}
-                >
-                  <option value="local">{t("settings.localRecall")}</option>
-                  <option value="voyage">Voyage AI</option>
-                  <option value="openai">OpenAI</option>
-                </select>
-              </div>
-
-              {settings.embedding_backend === "local" && (
-                <div className="settings-subsection-desc">{t("settings.localHint")}</div>
-              )}
-              {settings.embedding_backend === "voyage" && (
-                <>
-                  <div className="settings-row">
-                    <div className="settings-label">
-                      <span>{t("settings.voyageModel")}</span>
-                    </div>
-                    <select
-                      className="settings-select"
-                      value={settings.voyage_model}
-                      onChange={(e) => setSettings((s) => ({ ...s, voyage_model: e.target.value }))}
-                    >
-                      {VOYAGE_MODELS.map((m) => (
-                        <option key={m.value} value={m.value}>{m.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <KeyRow
-                    label="Voyage API key"
-                    isSet={settings.voyage_api_key_set}
-                    pendingKey={voyageKey}
-                    onChange={setVoyageKey}
-                    onClear={() => setVoyageKey("")}
-                    placeholder="pa-…"
-                  />
-                  {!settings.voyage_api_key_set && voyageKey === null && (
-                    <div className="settings-warning">{t("settings.warn.voyage")}</div>
-                  )}
-                </>
-              )}
-
-              {settings.embedding_backend === "openai" && (
-                <>
-                  <div className="settings-row">
-                    <div className="settings-label">
-                      <span>{t("settings.openaiEmbedModel")}</span>
-                    </div>
-                    <select
-                      className="settings-select"
-                      value={settings.openai_embedding_model}
-                      onChange={(e) => setSettings((s) => ({ ...s, openai_embedding_model: e.target.value }))}
-                    >
-                      {OPENAI_EMBEDDING_MODELS.map((m) => (
-                        <option key={m.value} value={m.value}>{m.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <KeyRow
-                    label="OpenAI API key"
-                    isSet={settings.openai_api_key_set}
-                    pendingKey={openaiKey}
-                    onChange={setOpenaiKey}
-                    onClear={() => setOpenaiKey("")}
-                    placeholder="sk-…"
-                  />
-                  {!settings.openai_api_key_set && openaiKey === null && (
-                    <div className="settings-warning">{t("settings.warn.openaiEmbed")}</div>
-                  )}
-                </>
-              )}
-            </section>
-            )}
-
             {/* ── Memory Injection ── */}
             {active === "injection" && (
             <section className="settings-section">
               <div className="settings-section-title">{t("settings.sec.injection")}</div>
+              <p className="settings-subsection-desc">{t("settings.localHint")}</p>
 
               <div className="settings-row">
                 <div className="settings-label">

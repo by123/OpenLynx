@@ -49,10 +49,10 @@ def judge_timeout() -> Optional[float]:
 
 
 def get_goal_text(data_dir: Path) -> Optional[str]:
-    """Read the goal text for a store directly from SQLite (no Chroma).
+    """Read the goal text for a store directly from SQLite.
 
     Returns None if the store, table, or goal row is absent — keeping this
-    cheap on the hook hot path, which opens its own Chroma-backed Memory only
+    cheap on the hook hot path, which opens its own Memory only
     after a turn survives the gate.
     """
     db_path = paths_for(data_dir)["db_path"]

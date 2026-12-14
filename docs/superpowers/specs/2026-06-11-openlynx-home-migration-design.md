@@ -17,7 +17,7 @@ as hook configuration files and symlinks.
 ## Current State
 
 The package currently treats `~/.claude/lynx-memory/` as the global data store.
-It writes `.env`, SQLite, Chroma, hook logs, and transient state under that
+It writes `.env`, SQLite, hook logs, and transient state under that
 directory. `lynx-memory init` also copies bundled slash commands directly into
 `~/.claude/commands/`.
 
@@ -34,7 +34,6 @@ The default global home becomes:
   .env
   db/
     memory.db
-    chroma/
     hook.log
     last_turn.json
   commands/

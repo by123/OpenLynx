@@ -23,7 +23,6 @@ DATA_DIR = GLOBAL_DATA_DIR
 ENV_FILE = GLOBAL_DATA_DIR / ".env"
 DB_DIR = GLOBAL_DATA_DIR / "db"
 DB_PATH = DB_DIR / "memory.db"
-CHROMA_DIR = DB_DIR / "chroma"
 LOG_PATH = DB_DIR / "hook.log"
 STATE_PATH = DB_DIR / "last_turn.json"
 OPENLYNX_COMMANDS_DIR = GLOBAL_DATA_DIR / "commands"
@@ -56,7 +55,6 @@ def paths_for(data_dir: Path) -> dict:
         "env_file": data_dir / ".env",
         "db_dir": db_dir,
         "db_path": db_dir / "memory.db",
-        "chroma_dir": db_dir / "chroma",
         "log_path": db_dir / "hook.log",
         "state_path": db_dir / "last_turn.json",
     }
@@ -98,7 +96,7 @@ def load_env(data_dir: Optional[Path] = None) -> None:
     """Load .env from the given data_dir into os.environ.
 
     When `data_dir` is a project store, the global .env is also loaded as a
-    fallback so a single VOYAGE_API_KEY in the global store works everywhere.
+    fallback so global settings apply across projects.
     """
     target = (data_dir or GLOBAL_DATA_DIR) / ".env"
     if target.exists():

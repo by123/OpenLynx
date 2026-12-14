@@ -10,8 +10,6 @@ def search_scoped(
     scope: str = "auto",
     top_k: int = 5,
     min_score: float = 0.3,
-    lock_timeout: Optional[float] = None,
-    local_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Scope-aware search across project and/or global stores.
 
@@ -26,8 +24,6 @@ def search_scoped(
     Each result is annotated with a `scope` field ("project" | "global").
     """
     from ..config import GLOBAL_DATA_DIR, find_project_root
-    from . import Memory
-    from ..embeddings import embedding_backend
     from ._local import search_snapshot
 
     proj_dir = find_project_root(cwd) if cwd else None
@@ -49,14 +45,7 @@ def search_scoped(
     pooled: List[Dict[str, Any]] = []
     per_store_results: Dict[str, List[Dict[str, Any]]] = {}
     for label, ddir in targets:
-        if local_only or embedding_backend() == "local":
-            results = search_snapshot(ddir, query, per_store_k, min_score, cwd or "")
-        else:
-            m = Memory(data_dir=ddir, lock_timeout=lock_timeout)
-            try:
-                results = m.search(query, top_k=per_store_k, min_score=min_score)
-            finally:
-                m.close()
+        results = search_snapshot(ddir, query, per_store_k, min_score, cwd or "")
         for r in results:
             r["scope"] = label
         per_store_results[label] = results

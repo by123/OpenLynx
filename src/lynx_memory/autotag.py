@@ -37,7 +37,6 @@ _STACK_KEYWORDS = {
     "react": "stack:react",
     "typescript": "stack:typescript",
     "sqlite": "stack:sqlite",
-    "chroma": "stack:chroma",
 }
 
 _GENERIC_PARTS = {

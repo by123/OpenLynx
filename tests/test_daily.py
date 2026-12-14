@@ -9,8 +9,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-FAKE_VEC = [0.1] * 16
-
 
 class BuildDigestTest(unittest.TestCase):
     def setUp(self):
@@ -21,10 +19,9 @@ class BuildDigestTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _memory(self):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
+        from lynx_memory.storage import Memory
 
-            return Memory(data_dir=self.data_dir)
+        return Memory(data_dir=self.data_dir)
 
     def _add_turn(self, ts, user, asst, summary=None):
         m = self._memory()
@@ -119,19 +116,18 @@ class GlobalDigestTest(unittest.TestCase):
             for i, t in enumerate(tmps):
                 d = Path(t.name) / f"app{i}" / ".lynx-memory"
                 d.mkdir(parents=True)
-                with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-                    from lynx_memory.storage import Memory
+                from lynx_memory.storage import Memory
 
-                    m = Memory(data_dir=d)
-                    try:
-                        m.db.execute(
-                            "INSERT INTO turns(id, session_id, ts, user_msg, assistant_msg, summary) "
-                            "VALUES(?,?,?,?,?,?)",
-                            (f"t{i}", "s", time.time(), "u", "a", f"did thing {i}"),
-                        )
-                        m.db.commit()
-                    finally:
-                        m.close()
+                m = Memory(data_dir=d)
+                try:
+                    m.db.execute(
+                        "INSERT INTO turns(id, session_id, ts, user_msg, assistant_msg, summary) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (f"t{i}", "s", time.time(), "u", "a", f"did thing {i}"),
+                    )
+                    m.db.commit()
+                finally:
+                    m.close()
                 dirs.append(d)
 
             with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}, clear=True), mock.patch(

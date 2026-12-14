@@ -3,7 +3,7 @@ description: Permanently delete lynx-memory history (requires double confirmatio
 allowed-tools: Bash(lynx-memory:*)
 ---
 
-You are helping the user **permanently delete** lynx-memory history (sqlite + chroma vector store). This is irreversible. Follow the steps below strictly.
+You are helping the user **permanently delete** lynx-memory history. This is irreversible. Follow the steps below strictly.
 
 ## Step 1: Check current status
 

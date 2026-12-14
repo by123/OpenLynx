@@ -12,9 +12,7 @@ embedded replica.
 """
 from __future__ import annotations
 
-import math
-import struct
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Iterator, List, Optional, Sequence
 
 
 class _Row:
@@ -124,127 +122,6 @@ class LibsqlConnection:
             self._raw.close()
         except Exception:
             pass
-
-
-class LibsqlVectorCollection:
-    """A Chroma-collection-compatible view backed by a libSQL vector table.
-
-    Embeddings are stored as packed float32 BLOBs in `turn_vectors` /
-    `summary_vectors` (which sync via the embedded replica), and similarity
-    is brute-force cosine in Python — fine at single-user scale and trivially
-    correct. Documents/metadata are rebuilt from the turns/summaries tables on
-    query, so the vector table only stores (id, dim, vec). Implements the
-    subset Chroma exposes that the code uses: count/add/upsert/delete/query.
-    """
-
-    def __init__(self, conn: "LibsqlConnection", kind: str) -> None:
-        self.conn = conn
-        self.kind = kind  # "turn" | "summary"
-        self.table = "turn_vectors" if kind == "turn" else "summary_vectors"
-
-    def count(self) -> int:
-        return self.conn.execute(f"SELECT COUNT(*) FROM {self.table}").fetchone()[0]
-
-    def add(self, ids, embeddings, documents=None, metadatas=None) -> None:
-        self.upsert(ids, embeddings)
-
-    def upsert(self, ids, embeddings, documents=None, metadatas=None) -> None:
-        rows = []
-        for i, vec in zip(ids, embeddings):
-            vals = [float(x) for x in vec]
-            rows.append((i, len(vals), struct.pack(f"<{len(vals)}f", *vals)))
-        if not rows:
-            return
-        # One multi-row INSERT per chunk, not one per id: a single write
-        # statement (and a single sync on commit) instead of N. 3 bind vars
-        # per row, kept well under SQLite's variable limit.
-        for start in range(0, len(rows), 300):
-            chunk = rows[start : start + 300]
-            self.conn.execute(
-                f"INSERT INTO {self.table}(id, dim, vec) VALUES "
-                + ",".join(["(?,?,?)"] * len(chunk))
-                + " ON CONFLICT(id) DO UPDATE SET dim=excluded.dim, vec=excluded.vec",
-                [v for row in chunk for v in row],
-            )
-        self.conn.commit()
-
-    def delete(self, ids=None) -> None:
-        ids = [i for i in (ids or []) if i is not None]
-        if not ids:
-            return
-        # Set-based delete: one `DELETE ... WHERE id IN (...)` per chunk rather
-        # than a round-trip per id (the whole point on a synced replica).
-        for start in range(0, len(ids), 800):
-            chunk = ids[start : start + 800]
-            placeholders = ",".join("?" for _ in chunk)
-            self.conn.execute(
-                f"DELETE FROM {self.table} WHERE id IN ({placeholders})", chunk
-            )
-        self.conn.commit()
-
-    def query(self, query_embeddings, n_results: int = 10, **_kw) -> Dict[str, list]:
-        q = [float(x) for x in query_embeddings[0]]
-        qn = math.sqrt(sum(x * x for x in q)) or 1.0
-        scored = []
-        for r in self.conn.execute(f"SELECT id, dim, vec FROM {self.table}"):
-            dim = r["dim"]
-            if dim != len(q):  # different embedding model/dim — skip
-                continue
-            vec = struct.unpack(f"<{dim}f", r["vec"])
-            dot = 0.0
-            vn2 = 0.0
-            for a, b in zip(q, vec):
-                dot += a * b
-                vn2 += b * b
-            cos = dot / (qn * (math.sqrt(vn2) or 1.0))
-            scored.append((r["id"], 1.0 - cos))  # cosine distance, like Chroma
-        scored.sort(key=lambda t: t[1])
-        top = scored[: max(0, n_results)]
-        ids = [t[0] for t in top]
-        dists = [t[1] for t in top]
-        docs, metas = self._docs_metas(ids)
-        return {"ids": [ids], "documents": [docs], "metadatas": [metas], "distances": [dists]}
-
-    def _docs_metas(self, ids: List[str]):
-        if not ids:
-            return [], []
-        ph = ",".join("?" for _ in ids)
-        docs: List[str] = []
-        metas: List[dict] = []
-        if self.kind == "turn":
-            rowmap = {
-                r["id"]: r
-                for r in self.conn.execute(
-                    f"SELECT id, ts, cwd, session_id, user_msg, assistant_msg "
-                    f"FROM turns WHERE id IN ({ph})",
-                    ids,
-                )
-            }
-            for i in ids:
-                r = rowmap.get(i)
-                if r is None:
-                    docs.append("")
-                    metas.append({})
-                    continue
-                docs.append(f"User: {r['user_msg']}\n\nAssistant: {r['assistant_msg']}")
-                metas.append({"session_id": r["session_id"], "ts": r["ts"], "cwd": r["cwd"] or ""})
-        else:
-            rowmap = {
-                r["id"]: r
-                for r in self.conn.execute(
-                    f"SELECT id, ts, session_id, summary FROM summaries WHERE id IN ({ph})",
-                    ids,
-                )
-            }
-            for i in ids:
-                r = rowmap.get(i)
-                if r is None:
-                    docs.append("")
-                    metas.append({})
-                    continue
-                docs.append(r["summary"])
-                metas.append({"session_id": r["session_id"], "ts": r["ts"]})
-        return docs, metas
 
 
 def connect_replica(

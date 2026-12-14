@@ -3,9 +3,9 @@
 With PRUNE_NO_VALUE=1 the note prompt lets the model answer exactly
 `NO_VALUE` (greetings, small talk, empty/aborted exchanges, pure harness text,
 templated batch jobs with no decision or finding). Such a turn is soft-deleted
-(row kept with `deleted_at`, vector dropped) and recorded in
+(row kept with `deleted_at`) and recorded in
 `~/.openlynx/worklog/pruned.jsonl`, so `lynx-memory restore-pruned` can bring
-it back (undelete + re-embed).
+it back.
 """
 from __future__ import annotations
 
@@ -69,8 +69,8 @@ def load() -> List[dict]:
 
 def restore(*, store: Optional[str] = None, since: Optional[float] = None, dry_run: bool = False,
             log: Callable[[str], None] = print) -> Dict[str, int]:
-    """Undelete pruned turns (set-based, one commit per store) and re-embed them."""
-    from .resummarize import _embed_paced, _open
+    """Undelete pruned turns (set-based, one commit per store)."""
+    from .resummarize import _open
 
     entries = load()
     chosen = [e for e in entries
@@ -98,29 +98,14 @@ def restore(*, store: Optional[str] = None, since: Optional[float] = None, dry_r
                 ph = ",".join("?" * len(ch))
                 mem.db.execute(f"UPDATE turns SET deleted_at = NULL WHERE id IN ({ph})", ch)
                 rows += [dict(r) for r in mem.db.execute(
-                    f"SELECT id, session_id, ts, cwd, user_msg, assistant_msg FROM turns WHERE id IN ({ph})",
+                    f"SELECT id FROM turns WHERE id IN ({ph})",
                     ch).fetchall()]
             mem.db.commit()
         finally:
             mem.close()
-        docs = [f"User: {r['user_msg']}\n\nAssistant: {r['assistant_msg']}" for r in rows]
-        vecs = _embed_paced(docs, log)
-        ok = [(r, v, doc) for r, v, doc in zip(rows, vecs, docs) if v is not None]
-        if ok:
-            mem = _open(d)
-            try:
-                mem.turns.upsert(
-                    ids=[r["id"] for r, _, _ in ok], embeddings=[v for _, v, _ in ok],
-                    documents=[doc for _, _, doc in ok],
-                    metadatas=[{"session_id": r["session_id"], "ts": r["ts"], "cwd": r["cwd"] or ""}
-                               for r, _, _ in ok],
-                )
-                mem.db.commit()
-            finally:
-                mem.close()
         restored |= {r["id"] for r in rows}
         stats["restored"] += len(rows)
-        log(f"  {s}: restored {len(rows)} turn(s), re-embedded {len(ok)}")
+        log(f"  {s}: restored {len(rows)} turn(s)")
     keep = [e for e in entries if e.get("turn_id") not in restored]
     p = log_path()
     with _lock:

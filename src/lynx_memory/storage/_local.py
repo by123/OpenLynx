@@ -1,4 +1,4 @@
-"""Local keyword recall over live rows, including turns with no vector."""
+"""Local keyword recall over live turns and session notes."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def search_local(
 
 
 def search_snapshot(data_dir: Path, query: str, top_k: int, min_score: float, cwd: str) -> list[dict]:
-    """Read a local snapshot without opening a Turso client or a Chroma collection."""
+    """Read a local snapshot without opening a Turso client."""
     from ._base import resolve_sync
 
     url, token, enabled = resolve_sync(data_dir)

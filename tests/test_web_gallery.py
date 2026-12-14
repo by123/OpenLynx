@@ -3,7 +3,6 @@ try:
 except ModuleNotFoundError:
     from . import _hermetic  # noqa: F401
 
-import os
 import sqlite3
 import unittest
 from contextlib import nullcontext
@@ -42,10 +41,9 @@ class WebGalleryTest(unittest.TestCase):
             CREATE TABLE turn_tags(turn_id, tag_name);
             INSERT INTO turn_tags VALUES ('b', 'demo');
         """)
-        for patcher in (patch.object(web, "_memory_for", return_value=nullcontext(store)),
-                        patch.dict(os.environ, EMBEDDING_BACKEND="local")):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(web, "_memory_for", return_value=nullcontext(store))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.client = TestClient(web.create_app())
 
     def test_overview_excludes_deleted_and_groups_by_local_day(self):
@@ -55,7 +53,7 @@ class WebGalleryTest(unittest.TestCase):
         self.assertEqual(result["activity"][datetime.fromtimestamp(100).date().isoformat()], 3)
 
     def test_filters_apply_before_pagination_and_local_ranking(self):
-        for mode in ("keyword", "semantic"):
+        for mode in ("keyword", "relevance"):
             params = dict(host="Antigravity", mode=mode, page_size=1, q="hook", tag="demo")
             result = self.client.get("/api/turns", params=params).json()
             self.assertEqual(result["total"], 1)

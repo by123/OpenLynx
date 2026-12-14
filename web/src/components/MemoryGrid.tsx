@@ -26,7 +26,6 @@ interface Props {
   scope: Scope;
   lens: Lens;
   project: string;
-  local: boolean;
   refreshKey: number;
   onSelect: (sel: Selection) => void;
   /** Notify the parent that turn counts changed (e.g. after a bulk delete) so
@@ -43,7 +42,7 @@ function HostIcon({ host }: { host: string }) {
   return <Robot />;
 }
 
-export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, onCountsChanged }: Props) {
+export function MemoryGrid({ scope, lens, project, refreshKey, onSelect, onCountsChanged }: Props) {
   const { t, lang } = useI18n();
   const memory = lens === "memory";
   const [overview, setOverview] = useState<Overview>();
@@ -197,14 +196,14 @@ export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, 
   }, [scope, lens, source, page, submitted, activeTag, mode, date, host, refreshKey, reloadTick]);
 
   const totalPages = useMemo(() => {
-    if (lens === "memory" && mode === "semantic" && submitted) return 1;
+    if (lens === "memory" && mode === "relevance" && submitted) return 1;
     return Math.max(1, Math.ceil(total / PAGE_SIZE));
   }, [total, lens, mode, submitted]);
 
   const onSearch = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
-    if (mode === "semantic") setSource("all");
+    if (mode === "relevance") setSource("all");
     setSubmitted(query.trim());
   };
 
@@ -220,7 +219,7 @@ export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, 
 
   const sortedTags = useMemo(() => [...tags].sort((a, b) => b.count - a.count), [tags]);
   const hasFilter = Boolean(submitted || activeTag || date || host || source === "top");
-  const ranked = memory && mode === "semantic" && Boolean(submitted);
+  const ranked = memory && mode === "relevance" && Boolean(submitted);
   const count = Object.values(overview?.hosts ?? {}).reduce((sum, n) => sum + n, 0);
   const format = new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-GB", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
@@ -240,7 +239,7 @@ export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, 
               {memory ? overview && <>
                 <Stack />{t("status.memories", { n: count.toLocaleString() })}
                 <i />{t("sessions", { n: overview.sessions.toLocaleString() })}
-              </> : local ? t("localHistory") : t("status.retrievals", { n: total })}
+              </> : t("localHistory")}
             </div>
           </div>
           {overview && <Activity days={overview.activity} selected={date} onSelect={chooseDay} />}
@@ -263,12 +262,12 @@ export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, 
               <button type="button" aria-label={t("clear")} onClick={() => { setSubmitted(""); setQuery(""); setPage(1); }}><X /></button>
             </> : <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>}
             {memory && <label className="choice mode">
-              {mode === "keyword" ? t("mode.keyword") : t(local ? "ranked" : "mode.semantic")}<CaretDown />
+              {mode === "keyword" ? t("mode.keyword") : t("ranked")}<CaretDown />
               <select aria-label={t("mode.aria")} value={mode} onChange={(e) => {
                 setMode(e.target.value as SearchMode); setPage(1); setSource("all");
               }}>
                 <option value="keyword">{t("mode.keyword")}</option>
-                <option value="semantic">{t(local ? "ranked" : "mode.semantic")}</option>
+                <option value="relevance">{t("ranked")}</option>
               </select>
             </label>}
           </form>
@@ -330,7 +329,7 @@ export function MemoryGrid({ scope, lens, project, local, refreshKey, onSelect, 
           : !total && !error ? <div className="empty-panel">
             <MagnifyingGlass size={32} />
             <h2>{t(hasFilter ? "empty.noMatch" : memory ? "empty.noMemory" : "empty.noRetrieval")}</h2>
-            {(hasFilter || memory || !local) && <p>{t(hasFilter ? "empty.body.filter" : memory ? "empty.body.memory" : "empty.body.retrieval")}</p>}
+            {(hasFilter || memory) && <p>{t(hasFilter ? "empty.body.filter" : "empty.body.memory")}</p>}
             {hasFilter && <button className="link" onClick={onClear}>{t("clear")}</button>}
           </div> : (
           <div className={"entries " + view}>

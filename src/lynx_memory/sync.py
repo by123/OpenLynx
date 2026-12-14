@@ -110,18 +110,10 @@ def project_identity(root: Path) -> Tuple[str, str, Optional[str]]:
 
 # ──────────────────────────── migration ─────────────────────────────────────
 
-VECTOR_TABLES = ("turn_vectors", "summary_vectors")
-
-
 def migrate_local_to_remote(data_dir: Path, sync_url: str, sync_token: str) -> dict:
-    """Copy a local store (sqlite rows + vectors) into its remote DB.
+    """Copy active schema tables using INSERT OR IGNORE for repeat imports.
 
-    Idempotent: rows use INSERT OR IGNORE; vectors upsert by id. Returns a
-    per-table count summary.
-
-    Source selection matters on a re-bind. Once a store has been synced, its
-    freshest state — post-sync writes AND (in sync mode) the vector tables —
-    lives in the embedded replica `sync-<db>`, not in `memory.db`/Chroma. So
+    On a re-bind the newest records live in the embedded replica. So
     when a replica is present we read from it, then wipe it, so the freshly
     provisioned remote starts at a clean libSQL generation. Reusing a stale
     replica file against a new remote makes `raw.sync()` fail with
@@ -136,7 +128,6 @@ def migrate_local_to_remote(data_dir: Path, sync_url: str, sync_token: str) -> d
     from .storage._libsql import connect_replica
 
     db_path = paths_for(data_dir)["db_path"]
-    chroma_dir = paths_for(data_dir)["chroma_dir"]
     replica = db_path.with_name("sync-" + db_path.name)
 
     # Hold the same cross-process lock the hooks use: this re-provision deletes
@@ -144,27 +135,22 @@ def migrate_local_to_remote(data_dir: Path, sync_url: str, sync_token: str) -> d
     # at the end (and on process exit, since flock is fd-scoped).
     _lock_fd = _acquire_replica_lock(replica, 60)
 
-    # 1. Read every table from the freshest local source into memory *before*
+    # 1. Read current tables from the freshest local source into memory *before*
     #    touching the replica file (it doubles as the new remote's replica path).
     rebind = replica.exists()
     source_db = replica if rebind else db_path
     captured = []  # list of (table, cols, rows)
-    have_vector_rows = False
     if source_db.exists():
         local = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)
-        tables = [
-            r[0]
-            for r in local.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' AND name != '_meta'"
-            )
-        ]
-        for t in tables:
+        # Import only tables created by our current schema. Older databases
+        # may contain retired tables or unrelated local data.
+        available = {r[0] for r in local.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for t in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA):
+            if t not in available:
+                continue
             cols = [r[1] for r in local.execute(f"PRAGMA table_info({t})")]
             rows = [tuple(r) for r in local.execute(f"SELECT {','.join(cols)} FROM {t}").fetchall()]
             captured.append((t, cols, rows))
-            if t in VECTOR_TABLES and rows:
-                have_vector_rows = True
         local.close()
 
     # 2. On a re-bind, drop the stale replica + libSQL sidecars so the new
@@ -185,7 +171,7 @@ def migrate_local_to_remote(data_dir: Path, sync_url: str, sync_token: str) -> d
     remote.commit()
     remote.sync()
 
-    def insert_many(table: str, cols: list, rows: list, conflict: str = "INSERT OR IGNORE") -> None:
+    def insert_many(table: str, cols: list, rows: list) -> None:
         """Multi-row INSERT in chunks — one network round-trip per chunk
         instead of per row (the whole point: avoid N synchronous writes)."""
         if not rows:
@@ -193,58 +179,17 @@ def migrate_local_to_remote(data_dir: Path, sync_url: str, sync_token: str) -> d
         cl = ",".join(cols)
         tup = "(" + ",".join(["?"] * len(cols)) + ")"
         per = max(1, 800 // max(1, len(cols)))  # stay well under SQLite's var limit
-        tail = (
-            " ON CONFLICT(id) DO UPDATE SET "
-            + ",".join(f"{c}=excluded.{c}" for c in cols if c != "id")
-            if conflict == "UPSERT"
-            else ""
-        )
-        verb = "INSERT" if conflict == "UPSERT" else conflict
         for i in range(0, len(rows), per):
             chunk = rows[i : i + per]
-            sql = f"{verb} INTO {table}({cl}) VALUES " + ",".join([tup] * len(chunk)) + tail
+            sql = f"INSERT OR IGNORE INTO {table}({cl}) VALUES " + ",".join([tup] * len(chunk))
             params = [v for row in chunk for v in row]
             remote.execute(sql, params)
         remote.commit()
 
     summary: dict = {}
     for t, cols, rows in captured:
-        # vector tables key on `id` → UPSERT; relational tables may have
-        # composite keys → plain INSERT OR IGNORE.
-        conflict = "UPSERT" if t in VECTOR_TABLES else "INSERT OR IGNORE"
-        insert_many(t, cols, rows, conflict=conflict)
+        insert_many(t, cols, rows)
         summary[t] = remote.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-
-    # 3. First-time sync straight from memory.db: vectors aren't in the source
-    #    yet, so pull them from the local Chroma collections (no re-embedding).
-    if not have_vector_rows:
-        try:
-            import struct
-
-            import chromadb
-            from chromadb.config import Settings
-
-            cli = chromadb.PersistentClient(
-                path=str(chroma_dir), settings=Settings(anonymized_telemetry=False)
-            )
-            for name, table in (("turns", "turn_vectors"), ("summaries", "summary_vectors")):
-                try:
-                    src = cli.get_collection(name)
-                except Exception:
-                    continue
-                got = src.get(include=["embeddings"])
-                ids = got.get("ids")
-                embs = got.get("embeddings")
-                ids = [] if ids is None else list(ids)
-                embs = [] if embs is None else list(embs)
-                rows = []
-                for i, vec in zip(ids, embs):
-                    vals = [float(x) for x in vec]
-                    rows.append((i, len(vals), struct.pack(f"<{len(vals)}f", *vals)))
-                insert_many(table, ["id", "dim", "vec"], rows, conflict="UPSERT")
-                summary[table] = remote.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        except Exception as e:
-            summary["vectors_error"] = str(e)
 
     remote.sync()  # push everything we just wrote up to the remote
     remote.close()

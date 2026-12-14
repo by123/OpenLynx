@@ -556,7 +556,7 @@ def persist_last_turn(
             return "skip"
         digest = hashlib.sha256((user_text + "\0" + asst_text).encode()).hexdigest()
         a_uuid = f"{a_uuid}:{digest}"
-    if state.get(session_id) == a_uuid:
+    if state.get(session_id) in (a_uuid, "pending:" + a_uuid):
         return "skip"
 
     if len(user_text) > 8000:
@@ -572,8 +572,7 @@ def persist_last_turn(
     # (Stop vs UserPromptSubmit) doesn't re-judge the same turn. Fails open.
     from .goals import evaluate_turn_relevance
 
-    retry_index = state.get(session_id) == "pending:" + a_uuid
-    verdict = "store" if retry_index else evaluate_turn_relevance(data_dir, user_text, asst_text)
+    verdict = evaluate_turn_relevance(data_dir, user_text, asst_text)
     if verdict == "drop":
         _save_state(state_path, session_id, a_uuid)
         return "gated"
@@ -582,18 +581,17 @@ def persist_last_turn(
     try:
         mem.ensure_session(session_id, cwd)
         turn_id, action = mem.upsert_turn(
-            session_id, user_uuid, user_text, asst_text, cwd, revive=False, retry_index=retry_index
+            session_id, user_uuid, user_text, asst_text, cwd, revive=False
         )
     finally:
         mem.close()
 
-    if action.removesuffix("_pending") in ("insert", "update"):
+    if action in ("insert", "update"):
         try:
             from .summarizer import spawn_background
 
             spawn_background(str(data_dir), turn_id, judge=(verdict == "defer"))
         except Exception:
             pass
-    marker = "pending:" + a_uuid if action.endswith("_pending") else a_uuid
-    _save_state(state_path, session_id, marker)
+    _save_state(state_path, session_id, a_uuid)
     return action

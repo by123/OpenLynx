@@ -30,7 +30,7 @@ def _data_dir_for(scope: str):
 
 @mcp.tool()
 def search_memory(query: str, top_k: int = 5, scope: str = "auto") -> dict:
-    """Semantically search prior conversations and session summaries.
+    """Search local prior conversations and session summaries.
 
     scope: auto | project | global | merged
     """

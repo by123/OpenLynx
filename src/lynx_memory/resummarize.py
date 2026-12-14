@@ -8,8 +8,7 @@ history written by an older/cheaper model onto Claude:
     (resumable: already-rewritten turns are skipped unless --force)
   - sessions: every session with >= 2 live turns, rebuilt from the (new) turn
     notes + the end of each reply; the session's live note is updated in place
-    (duplicates soft-deleted) and its vector re-embedded, paced for
-    rate-limited embedding keys
+    (duplicates soft-deleted)
 
 LLM calls run in a thread pool (`--jobs`); the store is opened only to read
 and to flush a batch (one transaction, one commit per batch — one remote push
@@ -101,10 +100,6 @@ def _flush_turn_notes(data_dir: Path, rows: List[Tuple[str, str, str]], source: 
                 mem.db.execute(
                     f"UPDATE turns SET deleted_at = ? WHERE id IN ({','.join('?' * len(ch))}) "
                     "AND deleted_at IS NULL", [now, *ch])
-            try:
-                mem.turns.delete(ids=ids)
-            except Exception:
-                pass
         per = 150  # 5 bound params per row, well under SQLite's limit
         for i in range(0, len(rows), per):
             chunk = rows[i : i + per]
@@ -233,35 +228,6 @@ def rewrite_turns(data_dir: Path, *, provider: str, model: Optional[str], jobs: 
 
 # ------------------------------------------------------------------ sessions
 
-def _embed_paced(texts: List[str], log: Callable[[str], None]) -> List[Optional[list]]:
-    """Embed in small batches, backing off on rate limits (free Voyage keys
-    allow ~3 requests / 10K tokens per minute). Failed items → None."""
-    from .embeddings import embed, embedding_backend
-
-    out: List[Optional[list]] = [None] * len(texts)
-    if embedding_backend() == "local":
-        return out
-    batch = 20
-    i = 0
-    while i < len(texts):
-        chunk = texts[i : i + batch]
-        for attempt in range(6):
-            try:
-                vecs = embed(chunk, input_type="document")
-                for j, v in enumerate(vecs):
-                    out[i + j] = v
-                break
-            except Exception as exc:
-                msg = str(exc).lower()
-                if "rate" in msg or "limit" in msg or "429" in msg:
-                    time.sleep(25 * (attempt + 1))
-                    continue
-                log(f"  ! embedding failed: {type(exc).__name__}: {exc}")
-                break
-        i += batch
-    return out
-
-
 def rewrite_sessions(data_dir: Path, *, jobs: int, force: bool, limit: Optional[int],
                      dry_run: bool, done_state: Dict[str, List[str]],
                      log: Callable[[str], None]) -> Dict[str, int]:
@@ -378,11 +344,6 @@ def rewrite_sessions(data_dir: Path, *, jobs: int, force: bool, limit: Optional[
             ch = dups[i : i + 800]
             db.execute(f"UPDATE summaries SET deleted_at = ? WHERE id IN ({','.join('?' * len(ch))})",
                        [now, *ch])
-        if dups:
-            try:
-                mem.summaries.delete(ids=dups)
-            except Exception:
-                pass
         db.commit()
     finally:
         mem.close()
@@ -390,23 +351,6 @@ def rewrite_sessions(data_dir: Path, *, jobs: int, force: bool, limit: Optional[
     done_state[key] = sorted(done | {r[0] for r in results})
     _save_done_sessions(done_state)
 
-    # vectors for the rewritten notes (outside the write transaction: network)
-    ids = [u[0] for u in updates] + [r[0] for r in inserts]
-    texts = [u[1] for u in updates] + [r[3] for r in inserts]
-    sids = [r[0] for r in results if (existing.get(r[0]) or [])] + [r[1] for r in inserts]
-    vecs = _embed_paced(texts, log)
-    ok = [(i, v, t, s) for i, v, t, s in zip(ids, vecs, texts, sids) if v is not None]
-    if ok:
-        mem = _open(data_dir)
-        try:
-            mem.summaries.upsert(
-                ids=[o[0] for o in ok], embeddings=[o[1] for o in ok], documents=[o[2] for o in ok],
-                metadatas=[{"session_id": o[3], "ts": now} for o in ok],
-            )
-            mem.db.commit()
-        finally:
-            mem.close()
-    stats["embedded"] = len(ok)
     return stats
 
 

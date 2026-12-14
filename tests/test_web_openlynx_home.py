@@ -153,7 +153,7 @@ class WebOpenLynxHomeTest(unittest.TestCase):
 
                 payload = settings | {
                     "top_k": 8,
-                    "voyage_api_key": "pa-test",
+                    "deepseek_api_key": "pa-test",
                     "openai_api_key": "",
                 }
                 response = client.put("/api/settings", json=payload)
@@ -161,7 +161,7 @@ class WebOpenLynxHomeTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             text = (home / ".env").read_text()
             self.assertIn("TOP_K='8'", text)
-            self.assertIn("VOYAGE_API_KEY='pa-test'", text)
+            self.assertIn("DEEPSEEK_API_KEY='pa-test'", text)
 
     def test_scopes_api_reports_global_openlynx_dir(self):
         with tempfile.TemporaryDirectory() as tmp:

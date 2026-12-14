@@ -24,10 +24,10 @@ from pydantic import BaseModel
 
 from . import projects as projects_mod
 from .config import GLOBAL_DATA_DIR, find_project_root, load_env
-from .embeddings import embedding_backend
 from .storage import Memory, SyncUnavailable, get_shared_memory, memory_lock
 from .storage._base import resolve_sync
 from .storage._crud import TURN_HOST, turn_filter
+from .storage._local import search_local
 
 logger = logging.getLogger("lynx_memory.web")
 if not logging.getLogger().handlers:
@@ -49,7 +49,7 @@ def _scope_dir(scope: str) -> Optional[Path]:
 
 
 def _sqlite_turn_count(data_dir: Path) -> int:
-    """Count turns without opening Chroma (avoids concurrent PersistentClient init).
+    """Count turns directly from the local SQLite file.
 
     When a store is libSQL-synced, Memory reads/writes the embedded replica
     `sync-memory.db`; the bare `memory.db` is left frozen at its pre-sync state
@@ -79,7 +79,7 @@ def _sqlite_turn_count(data_dir: Path) -> int:
 
 @contextmanager
 def _memory_for(scope: str, *, write: bool = False) -> Iterator[Memory]:
-    """Keep Chroma cached, but never reuse a libSQL handle across requests."""
+    """Share local SQLite connections and reopen synced replicas per request."""
     d = _scope_dir(scope)
     if d is None:
         raise HTTPException(status_code=404, detail=f"scope {scope!r} not available")
@@ -133,16 +133,12 @@ class SettingsBody(BaseModel):
     scope: str
     summary_backend: str
     openai_api_key: Optional[str] = None
-    voyage_api_key: Optional[str] = None
     deepseek_api_key: Optional[str] = None
     qwen_api_key: Optional[str] = None
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = ""
     deepseek_model: str = "deepseek-chat"
     qwen_model: str = "qwen-turbo"
-    embedding_backend: str = "voyage"
-    openai_embedding_model: str = "text-embedding-3-large"
-    voyage_model: str = "voyage-3.5"
     # cloud sync (Turso)
     sync_enabled: bool = False
     turso_api_token: Optional[str] = None
@@ -247,7 +243,6 @@ def create_app() -> FastAPI:
             "global_dir": str(GLOBAL_DATA_DIR),
             "cwd": str(cwd),
             "current_id": current_id,
-            "embedding_backend": embedding_backend(),
             "summary_enabled": os.getenv("SUMMARY_ENABLED", "1").lower() not in ("0", "false", "off", "no"),
             "scanned_at": reg.get("scanned_at"),
             "scopes": scopes,
@@ -313,14 +308,9 @@ def create_app() -> FastAPI:
         page_size = max(1, min(200, page_size))
         filters = dict(tag=tag, since=since, until=until, host=host, referenced=referenced)
         with _memory_for(scope) as mem:
-            if mode == "semantic" and q:
+            if mode == "relevance" and q:
                 where, params = turn_filter(**filters)
-                if embedding_backend() == "local":
-                    from .storage._local import search_local
-
-                    hits = search_local(mem.db, q, page_size, 0.0, "turns", filters=filters)
-                else:
-                    hits = mem.search(q, top_k=page_size, min_score=0.0, source="turns")
+                hits = search_local(mem.db, q, page_size, 0.0, "turns", filters=filters)
                 ids = [h["id"] for h in hits]
                 items: list[dict] = []
                 if ids:
@@ -339,7 +329,7 @@ def create_app() -> FastAPI:
                         it["score"] = score_by_id.get(it["id"])
                     items = ordered
                 _attach_retrieval_counts(mem, items)
-                return {"items": items, "total": len(items), "mode": "semantic"}
+                return {"items": items, "total": len(items), "mode": "relevance"}
             offset = (page - 1) * page_size
             items = mem.list_turns(limit=page_size, offset=offset, query=q, **filters)
             total = mem.count_turns(query=q, **filters)
@@ -474,9 +464,7 @@ def create_app() -> FastAPI:
         ids = [i for i in body.ids if i]
         if not ids:
             return {"ok": True, "deleted": 0}
-        # Set-based delete: one UPDATE per chunk + a single batched vector
-        # delete + one commit, instead of a write/round-trip per id (which on a
-        # synced store is one remote push per id).
+        # One transaction for the whole selection.
         with _memory_for(scope, write=True) as mem:
             deleted = mem.forget_many(ids)
         return {"ok": True, "deleted": deleted}
@@ -566,8 +554,6 @@ def create_app() -> FastAPI:
 
         raw_backend = _get("SUMMARY_BACKEND", "")
         backend = raw_backend if raw_backend in ("openai", "deepseek", "qwen", "claude", "auto") else "openai"
-        raw_emb = _get("EMBEDDING_BACKEND", "voyage")
-        embedding_backend = raw_emb if raw_emb in ("voyage", "openai", "local") else "voyage"
         return {
             "summary_enabled": _get("SUMMARY_ENABLED", "1") not in ("0", "false", "off", "no"),
             "top_k": int(_get("TOP_K", "5")),
@@ -575,20 +561,15 @@ def create_app() -> FastAPI:
             "scope": _get("LYNX_MEMORY_SCOPE", "auto"),
             "summary_backend": backend,
             "openai_api_key_set": _key_set("OPENAI_API_KEY"),
-            "voyage_api_key_set": _key_set("VOYAGE_API_KEY"),
             "deepseek_api_key_set": _key_set("DEEPSEEK_API_KEY"),
             "qwen_api_key_set": _key_set("QWEN_API_KEY") or _key_set("DASHSCOPE_API_KEY"),
             "openai_api_key_value": _get_key("OPENAI_API_KEY"),
-            "voyage_api_key_value": _get_key("VOYAGE_API_KEY"),
             "deepseek_api_key_value": _get_key("DEEPSEEK_API_KEY"),
             "qwen_api_key_value": _get_key("QWEN_API_KEY") or _get_key("DASHSCOPE_API_KEY"),
             "openai_model": _get("OPENAI_MODEL", "gpt-4o-mini"),
             "openai_base_url": _get("OPENAI_BASE_URL", ""),
             "deepseek_model": _get("DEEPSEEK_MODEL", "deepseek-chat"),
             "qwen_model": _get("QWEN_MODEL", "qwen-turbo"),
-            "embedding_backend": embedding_backend,
-            "openai_embedding_model": _get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-large"),
-            "voyage_model": _get("VOYAGE_MODEL", "voyage-3.5"),
             "sync_enabled": (_get("OPENLYNX_SYNC_ENABLED", "") or "").strip().lower()
             in ("1", "true", "yes", "on"),
             "turso_org": _get("TURSO_ORG", ""),
@@ -616,9 +597,6 @@ def create_app() -> FastAPI:
         set_key(str(env_file), "OPENAI_MODEL", body.openai_model.strip() or "gpt-4o-mini")
         set_key(str(env_file), "DEEPSEEK_MODEL", body.deepseek_model.strip() or "deepseek-chat")
         set_key(str(env_file), "QWEN_MODEL", body.qwen_model.strip() or "qwen-turbo")
-        set_key(str(env_file), "EMBEDDING_BACKEND", body.embedding_backend)
-        set_key(str(env_file), "OPENAI_EMBEDDING_MODEL", body.openai_embedding_model.strip() or "text-embedding-3-large")
-        set_key(str(env_file), "VOYAGE_MODEL", body.voyage_model.strip() or "voyage-3.5")
         openai_base_url = body.openai_base_url.strip()
         if openai_base_url:
             set_key(str(env_file), "OPENAI_BASE_URL", openai_base_url)
@@ -633,9 +611,6 @@ def create_app() -> FastAPI:
         os.environ["OPENAI_MODEL"] = body.openai_model.strip() or "gpt-4o-mini"
         os.environ["DEEPSEEK_MODEL"] = body.deepseek_model.strip() or "deepseek-chat"
         os.environ["QWEN_MODEL"] = body.qwen_model.strip() or "qwen-turbo"
-        os.environ["EMBEDDING_BACKEND"] = body.embedding_backend
-        os.environ["OPENAI_EMBEDDING_MODEL"] = body.openai_embedding_model.strip() or "text-embedding-3-large"
-        os.environ["VOYAGE_MODEL"] = body.voyage_model.strip() or "voyage-3.5"
         if openai_base_url:
             os.environ["OPENAI_BASE_URL"] = openai_base_url
         else:
@@ -664,7 +639,6 @@ def create_app() -> FastAPI:
         # API keys + sync tokens: only write when provided; "" = clear the key
         for env_key, value in [
             ("OPENAI_API_KEY", body.openai_api_key),
-            ("VOYAGE_API_KEY", body.voyage_api_key),
             ("DEEPSEEK_API_KEY", body.deepseek_api_key),
             ("QWEN_API_KEY", body.qwen_api_key),
             ("TURSO_API_TOKEN", body.turso_api_token),

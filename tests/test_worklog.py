@@ -9,18 +9,15 @@ import subprocess
 import tempfile
 import time
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-FAKE_VEC = [0.1] * 16
-
 
 def _memory(data_dir):
-    with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-        from lynx_memory.storage import Memory
+    from lynx_memory.storage import Memory
 
-        return Memory(data_dir=data_dir)
+    return Memory(data_dir=data_dir)
 
 
 def _insert_turn(data_dir, tid, session, ts, user, asst, cwd="", summary=None):
@@ -598,8 +595,7 @@ class ClaudeBackendTest(unittest.TestCase):
                 return False
 
             with mock.patch.object(summarizer, "judge_relevance", side_effect=judge_then_reingest), \
-                    mock.patch("lynx_memory.config.load_env", lambda *a, **k: None), \
-                    mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
+                    mock.patch("lynx_memory.config.load_env", lambda *a, **k: None):
                 summarizer._run_one(str(d), "t1", judge=True)
             m = _memory(d)
             try:
@@ -618,8 +614,7 @@ class ClaudeBackendTest(unittest.TestCase):
             m.close()
             with mock.patch.object(summarizer, "judge_relevance", return_value=False), \
                     mock.patch.object(summarizer, "summarize_with_source") as summ, \
-                    mock.patch("lynx_memory.config.load_env", lambda *a, **k: None), \
-                    mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
+                    mock.patch("lynx_memory.config.load_env", lambda *a, **k: None):
                 self.assertEqual(summarizer._run_one(str(d), "t1", judge=True), 0)
                 summ.assert_not_called()
             m = _memory(d)
@@ -670,10 +665,9 @@ class ResummarizeTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.d = Path(self._tmp.name)
-        for p in (mock.patch("lynx_memory.config.load_env", lambda *a, **k: None),
-                  mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC)):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch("lynx_memory.config.load_env", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -723,7 +717,6 @@ class ResummarizeTest(unittest.TestCase):
             m.close()
         state = {}
         with mock.patch("lynx_memory.hooks.on_session_end._summarize", return_value="中文会话笔记"), \
-                mock.patch("lynx_memory.resummarize._embed_paced", side_effect=lambda t, log: [FAKE_VEC] * len(t)), \
                 mock.patch("lynx_memory.resummarize._save_done_sessions"):
             st = resummarize.rewrite_sessions(self.d, jobs=2, force=False, limit=None, dry_run=False,
                                               done_state=state, log=lambda m: None)
@@ -743,7 +736,6 @@ class PruningTest(unittest.TestCase):
         self.d = Path(self._tmp.name) / "store"
         self.d.mkdir()
         for p in (mock.patch("lynx_memory.config.load_env", lambda *a, **k: None),
-                  mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC),
                   mock.patch.dict(os.environ, {"PRUNE_NO_VALUE": "1",
                                                "WORKLOG_DIR": str(Path(self._tmp.name) / "wl")})):
             p.start()
@@ -785,8 +777,7 @@ class PruningTest(unittest.TestCase):
         self.assertEqual([e["turn_id"] for e in entries], ["junk"])
         self.assertEqual(entries[0]["user"], "hi")
 
-        with mock.patch("lynx_memory.resummarize._embed_paced", side_effect=lambda t, log: [FAKE_VEC] * len(t)):
-            rs = pruning.restore(log=lambda m: None)
+        rs = pruning.restore(log=lambda m: None)
         self.assertEqual(rs["restored"], 1)
         self.assertEqual(self._live_ids(), {"keep", "junk"})
         self.assertEqual(pruning.load(), [])

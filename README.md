@@ -1,10 +1,10 @@
-# lynx-memory
+# OpenLynx
 
 [![PyPI](https://img.shields.io/pypi/v/openlynx?color=2ea44f&label=pypi)](https://pypi.org/project/openlynx/)
 [![Downloads](https://img.shields.io/pepy/dt/openlynx?color=2ea44f&label=downloads)](https://pepy.tech/project/openlynx)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](https://github.com/by123/OpenLynx/blob/main/LICENSE)
 
-[中文 README](./README.zh-CN.md)
+[中文 README](https://github.com/by123/OpenLynx/blob/main/README.zh-CN.md)
 
 OpenLynx shares long-term memory across [Claude Code](https://claude.com/claude-code),
 Codex and Antigravity. Install hooks for the assistants you use to save
@@ -27,7 +27,7 @@ Here is how the Claude Code [hooks](https://docs.claude.com/en/docs/claude-code/
 
 | Hook | What it does |
 | --- | --- |
-| `UserPromptSubmit` | Finds relevant memories with local or vector search and adds them to the session. |
+| `UserPromptSubmit` | Finds relevant memories with local keyword search and adds them to the session. |
 | `Stop` | Saves the turn. If summaries are enabled, a background worker attempts to write a turn note. |
 | `SessionEnd` | If summaries are enabled, a background worker attempts to create or update the session note. |
 
@@ -38,26 +38,41 @@ done, plus a living card per project — built nightly by a scheduled job.
 Storage:
 
 - **SQLite** — source of truth for raw turns, per-turn summaries, and session summaries.
-- **Chroma** — local vector index over turns + summaries.
-- **Voyage AI** (default) or **OpenAI** provides embeddings. Local recall skips embeddings.
 - **Claude** via headless Claude Code (`claude -p`, opt in with `SUMMARY_BACKEND=claude` — uses your own Claude login, no API key), or **OpenAI** (`gpt-4o-mini`), **DeepSeek** (`deepseek-chat`), **Qwen** (`qwen-turbo`) — summarization. Any one of these is enough.
-- **Turso / libSQL** (optional, off by default) — when [cloud sync](#cloud-sync) is on, SQLite rows and vectors replicate to your own remote database for cross-machine recall.
+- **Turso / libSQL** (optional, off by default) — when [cloud sync](#cloud-sync) is on, conversation history and notes replicate to your own remote database for cross-machine recall.
 
-## Install
+## Install or upgrade
+
+Use Python 3.10 or later. The package is named `openlynx` and the command is `lynx-memory`.
 
 ```bash
-pip install openlynx
-lynx-memory init
+python -m pip install --upgrade openlynx
+lynx-memory --version
 ```
 
-`init` will:
+Run the command for each assistant you use. For Codex and Antigravity only, run the first two commands.
+
+| Assistant | Install or refresh hooks |
+| --- | --- |
+| Codex | `lynx-memory init --target codex` |
+| Antigravity / AGY | `lynx-memory init --target agy` |
+| Claude Code (default) | `lynx-memory init` |
+| All three | `lynx-memory init --target all` |
+
+**Upgrading from 0.8.x to 0.9.0** keeps your databases and synced replicas in place.
+You can search existing conversations without importing them again or regenerating summaries.
+After refreshing hooks, restart each assistant and review changed commands in Codex with `/hooks`.
+If the local web server is running, stop it with `Ctrl+C` in its terminal and run `lynx-memory web` again.
+
+### Verify the installation
+
+For Claude Code, the first run of `lynx-memory init` performs these steps.
 
 1. Create the shared OpenLynx home at `~/.openlynx/`.
-2. Prompt for a `VOYAGE_API_KEY` when using the default Voyage backend. Local recall skips this step.
-3. Write the default `.env` (`MIN_SCORE=0.7`, `SUMMARY_ENABLED=1`, `SUMMARY_BACKEND=auto`) — set `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `QWEN_API_KEY` to enable per-turn summarization (configurable later via the Web UI ⚙ Settings panel).
-4. Back up your existing `~/.claude/settings.json` and add the three hooks.
-5. Link shared commands and the OpenLynx skill into supported host directories.
-6. Print verification steps.
+2. Write the default `.env` (`MIN_SCORE=0.7`, `SUMMARY_ENABLED=1`, `SUMMARY_BACKEND=auto`) — set `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `QWEN_API_KEY` to enable per-turn summarization (configurable later via the Web UI ⚙ Settings panel).
+3. Back up your existing `~/.claude/settings.json` and add the three hooks.
+4. Link shared commands and the OpenLynx skill into supported host directories.
+5. Print verification steps.
 
 If a legacy `~/.claude/lynx-memory/` store exists and `~/.openlynx/` does not,
 `init` migrates it to `~/.openlynx/` before installing hooks. If both exist,
@@ -84,21 +99,23 @@ Then open a fresh Claude Code session, chat for a few turns, and run:
 lynx-memory status
 ```
 
-You should see `turns` and `chroma_turns` counters going up.
+The `turns` count should increase after you save a new conversation.
 
 ## Local recall
 
-Set these values in `~/.openlynx/.env` to use existing turns and notes without an embedding service, a model download or a separate model call from hooks.
+Recall runs locally and requires no API key or model download.
+Optional summaries and goal checks can incur charges with your provider.
+To disable both in hooks,
+set both options in `~/.openlynx/.env`.
 
 ```dotenv
-EMBEDDING_BACKEND=local
 SUMMARY_ENABLED=0
 GOAL_GATING_ENABLED=0
 ```
 
 Run `lynx-memory recall "database port" --limit 5` for a read-only search. Scope follows the current project by default. Use `--scope merged` to search the current project and global stores together. Local matching uses Chinese character pairs, English keywords and identifiers. Short follow-ups like “继续” and “continue” retrieve the latest two turns in the same working directory. Try synonyms if a query misses a differently worded answer.
 
-The active agent evaluates excerpts ranked by term coverage and rarity. They consume context in the current session. Existing vectors are preserved and new rows need no vectors. Local hook recall and `lynx-memory recall` read the on-disk snapshot without a remote pull or retrieval-history write. Existing Turso synchronization on writes and independent scheduled jobs remain configured.
+The active agent evaluates excerpts ranked by term coverage and rarity. They consume context in the current session. Local hook recall and `lynx-memory recall` read the on-disk snapshot without a remote pull or retrieval-history write. Existing Turso synchronization on writes and independent scheduled jobs remain configured.
 
 ## Codex CLI (cross-host memory)
 
@@ -137,14 +154,16 @@ Turns written in Claude Code, Codex, and AGY all share `~/.openlynx/` (and proje
 | ------------------------ | ----------------------------------------------------------------------------------------- |
 | `lynx-memory init`       | Install hooks, slash commands, and skill links (`--goal "…"` sets a global goal).         |
 | `lynx-memory init-project` | Create a `.lynx-memory/` marker in cwd to enable project-level storage (`--goal "…"`).  |
+| `lynx-memory recall "database port" --limit 5` | Search local memory in read-only mode. Add `--scope merged` to include both the current project and global store. |
+| `lynx-memory web` | Start the [memory browser](#web-ui). Use `--no-open` to skip opening a browser. |
 | `lynx-memory status`     | Show data dir, hook registration, DB stats, and the active goal.                          |
 | `lynx-memory goal`       | View/set/clear the per-scope goal (`goal show \| set "…" \| clear`, with `--scope`).      |
 | `lynx-memory worklog`    | Work journal: `backfill` (all history), `run` (last 14 days, default for the scheduler), `status`, `show [--day D \| --project P]`, `export`. See [Work journal](#work-journal). |
 | `lynx-memory resummarize` | Rewrite every stored turn note and session note with the active backend (e.g. move an older history onto Claude): `--jobs N` parallel calls, resumable (already-rewritten notes are skipped), `--what turns,sessions`, `--dry-run`. |
-| `lynx-memory restore-pruned` | Undo pruning: undelete turns removed as no-value and re-embed them (`--store`, `--since`, `--dry-run`). |
+| `lynx-memory restore-pruned` | Undo pruning: undelete turns removed as no-value (`--store`, `--since`, `--dry-run`). |
 | `lynx-memory schedule`   | Run the journal automatically: `install [--at HH:MM …]` (default 20:30 + 08:30), `uninstall`, `status`, `run-now` — launchd on macOS, cron on Linux. |
 | `lynx-memory daily`      | Summarize a project's turns for today, optionally push to your phone (`--notify`, `--all`, `--project`, `--since-hours`). |
-| `lynx-memory doctor`     | Verify Python, deps, API key, and `settings.json`.                                        |
+| `lynx-memory doctor`     | Verify Python, dependencies, local recall and `settings.json`.                                        |
 | `lynx-memory merge`      | Merge memory between the project and global stores (`--from` / `--to`, with `--dry-run`). |
 | `lynx-memory sync`       | Sync memory to the cloud via Turso (`init` / `init --all` / `status` / `reconcile`). See [Cloud sync](#cloud-sync). |
 | `lynx-memory delete`     | Permanently delete memory for a scope (`--scope project\|global\|both`, double confirm).  |
@@ -364,10 +383,9 @@ that started the server to stop it.
 | --- | --- |
 | Keyword | Match text in prompts and replies, including errors, filenames and identifiers. |
 | Relevance | Rank local matches by term coverage and rarity. Assistant, date and tag filters apply before the 30-result limit. |
-| Semantic | Search by meaning with Voyage or OpenAI embeddings. The configured provider receives the query text. |
 
-Select **Settings → Recall → Local keywords (no API)** to enable relevance
-search. Settings for recall, injection, summaries and sync are saved in
+Both search modes work locally. **Settings → Memory injection** controls
+how many memories hooks include and the minimum score. Settings are saved in
 `~/.openlynx/.env`. See [local recall](#local-recall) to also disable hook
 summaries and goal checks.
 
@@ -460,8 +478,8 @@ database, and the next sync pulls your existing memory down.
 
 The **global** store syncs separately through the `OPENLYNX_SYNC_*` env vars
 (also editable in the Settings panel, where the **Enable cloud sync** toggle
-flips `OPENLYNX_SYNC_ENABLED`). Both relational rows and vector embeddings are
-synced, so semantic search works across machines without re-embedding.
+flips `OPENLYNX_SYNC_ENABLED`). After the replica updates, local search can
+find conversations saved on other machines.
 
 If a hook can't get the replica's lock in time (or the remote is unreachable),
 it writes the turn to the plain local `db/memory.db` rather than lose it.
@@ -475,12 +493,10 @@ All optional, set in `~/.openlynx/.env`:
 
 | Variable          | Default                       | Purpose                                            |
 | ----------------- | ----------------------------- | -------------------------------------------------- |
-| `EMBEDDING_BACKEND` | `voyage` | Choose `local`, `voyage` or `openai`. Local search needs no API key. |
-| `VOYAGE_API_KEY` | — | Required only for Voyage embeddings. |
 | `TOP_K`           | `5`                           | Max memories injected per prompt                   |
 | `MIN_SCORE`       | `0.7`                         | Minimum recall score (0–1)                      |
-| `SUMMARY_ENABLED` | `1`                           | Set `0`/`false` to disable per-turn summarization  |
-| `SUMMARY_BACKEND` | `auto`                        | `auto` → first provider with a key (OpenAI → DeepSeek → Qwen); force with `claude`, `openai`, `deepseek`, or `qwen`. A forced backend never falls back to another. |
+| `SUMMARY_ENABLED` | `1`                           | Set `0` or `false` to disable automatic turn and session summaries. |
+| `SUMMARY_BACKEND` | `auto`                        | `auto` selects the first configured provider in order (OpenAI → DeepSeek → Qwen). Set `claude` to use Claude Code. Selecting an API provider gives it priority if its key is set. |
 | `CLAUDE_MODEL`    | `sonnet`                      | `claude` backend: journal units, project cards, session notes |
 | `CLAUDE_FAST_MODEL` | `haiku`                     | `claude` backend: per-turn notes and the goal judge |
 | `CLAUDE_BIN`      | `claude` on `PATH`            | Path to the Claude Code CLI                         |
@@ -493,7 +509,7 @@ All optional, set in `~/.openlynx/.env`:
 | `WORKLOG_EXCLUDE` | —                             | Comma-separated globs of project paths to leave out |
 | `WORKLOG_INJECT_BRIEF` | `1`                      | Inject the project card on a session's first prompt |
 | `WORKLOG_LANG`    | auto                          | `zh` / `en` labels in the exported Markdown         |
-| `OPENAI_API_KEY`  | —                             | Required for OpenAI summaries or embeddings             |
+| `OPENAI_API_KEY`  | —                             | Required for OpenAI summaries             |
 | `OPENAI_MODEL`    | `gpt-4o-mini`                 | OpenAI model used for summarization                |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1`   | Override for OpenAI-compatible endpoints           |
 | `DEEPSEEK_API_KEY`| —                             | Required when `SUMMARY_BACKEND=deepseek`           |
@@ -502,7 +518,7 @@ All optional, set in `~/.openlynx/.env`:
 | `QWEN_API_KEY`    | —                             | Required when `SUMMARY_BACKEND=qwen` (`DASHSCOPE_API_KEY` also accepted) |
 | `QWEN_MODEL`      | `qwen-turbo`                  | Qwen model used for summarization                  |
 | `QWEN_BASE_URL`   | DashScope compatible-mode URL | Override for the Qwen/DashScope endpoint           |
-| `LYNX_MEMORY_DIR` | `~/.openlynx`                 | Where SQLite + Chroma live                         |
+| `LYNX_MEMORY_DIR` | `~/.openlynx`                 | Global store location                         |
 | `TURSO_API_TOKEN` | —                             | Turso API token; provisions per-project DBs via `lynx-memory sync init` |
 | `TURSO_ORG`       | —                             | Turso organization slug                            |
 | `TURSO_GROUP`     | `default`                     | Turso database group new project DBs are created in |
@@ -541,11 +557,11 @@ rm -rf ~/.openlynx                       # nuke directly (irreversible)
 
 - Global memory defaults to `~/.openlynx/`. Project stores live in each
   project's `.lynx-memory/` directory.
-- [Local recall](#local-recall) skips embedding services. Recalled excerpts
-  enter the active assistant's context. Remote embedding and summary providers
-  receive the text they process.
+- [Local recall](#local-recall) adds matching excerpts to the current
+  assistant's context. Optional remote summary providers receive the text
+  they process.
 - [Cloud sync](#cloud-sync) is off by default. Enabling it uploads turns,
-  notes, tags and existing vectors to your configured Turso database.
+  notes and tags to your configured Turso database.
 - For encryption at rest, point `LYNX_MEMORY_DIR` to an encrypted volume.
 
 ## Roadmap
@@ -586,27 +602,34 @@ rm -rf ~/.openlynx                       # nuke directly (irreversible)
 - [ ] **Richer automatic tagging (precise vs associative)**
   Stronger auto-labeling for turns, with a switchable **precise** mode (tight,
   literal, auditable tags) vs **associative** mode (broader links and softer
-  clusters to improve semantic recall).
+  clusters to improve recall).
 
 - [ ] **Recall modes & tunable ranking**
-  Let users steer what gets injected beyond raw similarity — combine signals
+  Let users steer what gets injected beyond keyword matching — combine signals
   such as **retrieval / hit count**, **relevance score**, and **recency**, with
   presets or manual weighting so priority matches your workflow.
 
 ## Changelog
 
-Full history on [GitHub Releases](https://github.com/by123/OpenLynx/releases).
+[Browse version tags](https://github.com/by123/OpenLynx/tags)
 
-- **Unreleased** — Added assistant filters, an activity heatmap and local relevance search. Fixed HTTP 500 errors in the global memory list and overview when a stale connection outlived a replica update.
-- **0.8.1** — **Usage cap** (`CLAUDE_USAGE_CAP`, default window `five_hour`): OpenLynx reads plan utilization from every `claude -p` call and stops calling Claude at the cap until the window resets. **Pruning** (`PRUNE_NO_VALUE=1` / `resummarize --prune`): turns the note writer judges worthless are soft-deleted and logged; `lynx-memory restore-pruned` undoes it. `lynx-memory resummarize`: rewrite every stored turn note and session note with the active backend (parallel, resumable, batched single-commit writes; session notes updated in place, duplicates dropped, vectors re-embedded with rate-limit pacing). Turn notes now keep the end of long replies.
+### 0.9.0
+
+- **Local recall.** Hooks, the CLI, MCP and the web app search local text without a key. Your current assistant chooses which excerpts to use. Optional summaries and goal checks can still call a model.
+- **Codex and Antigravity hooks.** Codex saves final replies by turn and can recover late transcript updates on the next prompt. AGY skips cancellations, failures and unfinished background tasks. Disabling summaries now also skips session notes at session end.
+- **Memory browser.** Filter by assistant, pick a day on the heatmap and rank results by relevance. Fixed HTTP 500 errors when opening global memory or its overview after a replica update.
+- **Note maintenance.** `resummarize` supports parallel work and resuming interrupted runs. Turn notes keep the end of long replies. Set `CLAUDE_USAGE_CAP` to limit Claude usage. After opting into pruning with `PRUNE_NO_VALUE=1` or `resummarize --prune`, use `restore-pruned` to recover removed turns.
+
+### Earlier versions
+
 - **0.8.0** — **Work journal** (`lynx-memory worklog`): every store's history summarized by Claude into project × day units (work items with honest status, reusable facts, evidence) and rolling project cards; `backfill` for all history, fingerprint-based incremental runs, resumable staging, single-transaction writes; Markdown/JSON exports; **Work log** tab in the Web UI; project brief injected on a session's first prompt. **`claude` summarization backend** (headless `claude -p`, opt-in) for turn notes, session notes and the goal judge (deferred to the background worker). **`lynx-memory schedule`** installs the nightly job (launchd / cron) with automatic catch-up. Reliability: background workers no longer hold the store's replica lock during LLM calls; `lynx-memory sync reconcile` (and every journal run) merges rows stranded in the local fallback DB back into synced replicas; store discovery recognizes replica-only stores. Quality: harness noise (CLAUDE.md reminders, skill bodies, task notifications) is stripped before summarizing and no longer triggers recall; new typed note format (`[decision]`, `[pitfall]`, `[todo]` …); one session note per session, written from each reply's conclusion rather than its head.
 - **0.7.2** — Cross-process lock for the libSQL replica; set-based batch operations.
 - **0.7.1** — Soft-delete for turns and summaries, propagated through sync.
 - **0.7.0** — Web UI: one tab per project, bulk delete, project visibility.
 
-- **0.6.0** — **Cloud sync** via Turso (libSQL) embedded replicas: `lynx-memory sync init` provisions a per-project database (keyed off the git remote for stable cross-machine recall), `--all` syncs every store, and both rows and vector embeddings are uploaded. The Web UI ⚙ Settings panel is reorganized into a **left-hand menu**, with a **Cloud sync (Turso)** section that splits global-store sync from project-database provisioning.
+- **0.6.0** — **Cloud sync** via Turso (libSQL) embedded replicas: `lynx-memory sync init` provisions a per-project database (keyed off the git remote for stable cross-machine recall), `--all` syncs every store. The Web UI ⚙ Settings panel is reorganized into a **left-hand menu**, with a **Cloud sync (Turso)** section that splits global-store sync from project-database provisioning.
 - **0.5.0** — Redesigned web UI: full-width card gallery + side detail drawer, warm theme. Interface internationalized (**English by default**, one-click **中文**). Date filter on the memory list (`/api/turns` gains `since` / `until`).
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT — see [LICENSE](https://github.com/by123/OpenLynx/blob/main/LICENSE).

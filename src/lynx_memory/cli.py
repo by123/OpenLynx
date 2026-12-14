@@ -513,52 +513,18 @@ def _remove_agy_hook(payload: dict, event: str, command: str) -> bool:
     return True
 
 
-def _ensure_env_file() -> bool:
-    """Make sure ENV_FILE exists with at least a VOYAGE_API_KEY line.
-
-    If the file is missing or has no VOYAGE_API_KEY, prompt the user.
-    Returns True if it now contains a non-empty key.
-    """
+def _ensure_env_file() -> None:
+    """Set defaults on first install without rewriting a user's configuration."""
     ensure_dirs()
-    existing = {}
-    if ENV_FILE.exists():
-        for line in ENV_FILE.read_text().splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                existing[k.strip()] = v.strip()
-
-    if existing.get("EMBEDDING_BACKEND", "").strip("'\"").lower() == "local":
-        return True
-    if not existing.get("VOYAGE_API_KEY"):
-        try:
-            key = input(
-                "Enter your VOYAGE_API_KEY (get one at https://www.voyageai.com/): "
-            ).strip()
-        except EOFError:
-            key = ""
-        if not key:
-            _print_warn(
-                "VOYAGE_API_KEY not provided. Hooks will fail until you set it in "
-                f"{ENV_FILE}"
-            )
-            existing.setdefault("VOYAGE_API_KEY", "")
-        else:
-            existing["VOYAGE_API_KEY"] = key
-
-    existing.setdefault("TOP_K", "5")
-    existing.setdefault("MIN_SCORE", "0.7")
-    existing.setdefault("SUMMARY_ENABLED", "1")
-    existing.setdefault("SUMMARY_BACKEND", "auto")
-    existing.setdefault("GOAL_GATING_ENABLED", "1")
-    existing.setdefault("GOAL_STRICTNESS", "strict")
-
-    lines = [f"{k}={v}" for k, v in existing.items()]
-    ENV_FILE.write_text("\n".join(lines) + "\n")
+    if not ENV_FILE.exists():
+        ENV_FILE.write_text(
+            "TOP_K=5\nMIN_SCORE=0.7\nSUMMARY_ENABLED=1\nSUMMARY_BACKEND=auto\n"
+            "GOAL_GATING_ENABLED=1\nGOAL_STRICTNESS=strict\n"
+        )
     try:
-        os.chmod(ENV_FILE, 0o600)
-    except Exception:
+        ENV_FILE.chmod(0o600)
+    except OSError:
         pass
-    return bool(existing.get("VOYAGE_API_KEY"))
 
 
 # --------------------------------------------------------------------- commands
@@ -734,11 +700,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     OPENLYNX_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     _print_ok(f"Created {DATA_DIR}")
 
-    has_key = _ensure_env_file()
-    if has_key:
-        _print_ok(f"Wrote {ENV_FILE}")
-    else:
-        _print_warn(f"Wrote {ENV_FILE} (VOYAGE_API_KEY still empty)")
+    _ensure_env_file()
+    _print_ok(f"Using {ENV_FILE}")
 
     _apply_init_goal(GLOBAL_DATA_DIR, "global", getattr(args, "goal", None))
 
@@ -864,8 +827,13 @@ def cmd_recall(args: argparse.Namespace) -> int:
     """Read local candidates for the current agent, without starting another model."""
     from .storage import search_scoped
 
-    results = search_scoped(args.query, cwd=str(Path.cwd()), scope=args.scope,
-                            top_k=max(1, min(args.limit, 20)), min_score=0.3, local_only=True)
+    cwd = Path.cwd()
+    # Resolve the active on-disk replica even in a fresh shell.
+    load_env(None if args.scope == "global" else resolve_data_dir(cwd))
+    results = search_scoped(
+        args.query, cwd=str(cwd), scope=args.scope,
+        top_k=max(1, min(args.limit, 20)), min_score=0.3,
+    )
     for hit in results:
         day = time.strftime("%Y-%m-%d", time.localtime(hit["ts"]))
         print(f'[{day} {hit["scope"]} {hit["kind"]} {hit["score"]:.2f}]')
@@ -905,11 +873,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  hook log       : {LOG_PATH}")
     print(f"  settings.json  : {CLAUDE_SETTINGS_PATH}  (exists={CLAUDE_SETTINGS_PATH.exists()})")
 
-    backend = os.environ.get("EMBEDDING_BACKEND", "voyage").strip().lower()
-    print(f"  recall backend : {backend}")
-    if backend != "local":
-        key = "OPENAI_API_KEY" if backend == "openai" else "VOYAGE_API_KEY"
-        print(f"  {key} : {'set' if os.environ.get(key) else 'MISSING'}")
+    print("  recall         : local keyword search")
 
     if CLAUDE_SETTINGS_PATH.exists():
         try:
@@ -1008,7 +972,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         _print_ok("Python version OK.")
 
-    for mod in ("chromadb", "voyageai", "mcp", "openai", "dotenv"):
+    for mod in ("mcp", "openai", "dotenv"):
         try:
             __import__(mod)
             _print_ok(f"import {mod}")
@@ -1028,27 +992,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     active = resolve_data_dir(Path.cwd())
     load_env(active)
-    backend = os.environ.get("EMBEDDING_BACKEND", "voyage").strip().lower()
-    if backend == "local":
-        from .storage._local import search_snapshot
-        try:
-            search_snapshot(active, "OpenLynx", 1, 0, str(Path.cwd()))
-            _print_ok("local keyword recall enabled. No embedding API required.")
-        except sqlite3.Error as e:
-            _print_err(f"Could not read local memory: {e}")
-            rc = 1
-    else:
-        try:
-            from .embeddings import embed_one
-            v = embed_one("hello world", input_type="query")
-            if isinstance(v, list) and len(v) > 0:
-                _print_ok(f"{backend} API call OK (embedding dim={len(v)}).")
-            else:
-                _print_err("Voyage API returned an empty embedding.")
-                rc = 1
-        except Exception as e:
-            _print_err(f"{backend} API call failed: {e}")
-            rc = 1
+    from .storage._local import search_snapshot
+    try:
+        search_snapshot(active, "OpenLynx", 1, 0, str(Path.cwd()))
+        _print_ok("local keyword recall enabled.")
+    except sqlite3.Error as e:
+        _print_err(f"Could not read local memory: {e}")
+        rc = 1
 
     if CLAUDE_SETTINGS_PATH.exists():
         try:
@@ -1277,38 +1227,6 @@ def _copy_sqlite_rows(src_db: Path, dst_db: Path) -> dict:
     return counts
 
 
-def _copy_chroma(src_dir: Path, dst_dir: Path) -> dict:
-    """Copy embeddings + docs from src chroma to dst chroma using upsert."""
-    import chromadb
-    from chromadb.config import Settings
-
-    counts = {"turns": 0, "summaries": 0}
-    src = chromadb.PersistentClient(path=str(src_dir), settings=Settings(anonymized_telemetry=False))
-    dst = chromadb.PersistentClient(path=str(dst_dir), settings=Settings(anonymized_telemetry=False))
-
-    for name in ("turns", "summaries"):
-        try:
-            src_col = src.get_collection(name)
-        except Exception:
-            continue
-        dst_col = dst.get_or_create_collection(name, embedding_function=None, metadata={"hnsw:space": "cosine"})
-        n = src_col.count()
-        if n == 0:
-            continue
-        data = src_col.get(include=["embeddings", "documents", "metadatas"], limit=n)
-        ids = data.get("ids") or []
-        if not ids:
-            continue
-        dst_col.upsert(
-            ids=ids,
-            embeddings=data.get("embeddings"),
-            documents=data.get("documents"),
-            metadatas=data.get("metadatas"),
-        )
-        counts[name] = len(ids)
-    return counts
-
-
 def cmd_merge(args: argparse.Namespace) -> int:
     if args.from_ == args.to:
         _print_err("`--from` and `--to` must differ.")
@@ -1353,7 +1271,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
             s.close()
         return 0
 
-    # Touch target schema by opening a Memory once (creates tables + chroma dirs).
+    # Touch target schema by opening a Memory once.
     from .storage import Memory
     m = Memory(data_dir=dst_dir)
     m.close()
@@ -1363,13 +1281,6 @@ def cmd_merge(args: argparse.Namespace) -> int:
         f"SQLite copied: sessions={sql_counts['sessions']}, "
         f"turns={sql_counts['turns']}, summaries={sql_counts['summaries']}"
     )
-
-    try:
-        ch_counts = _copy_chroma(src_paths["chroma_dir"], dst_paths["chroma_dir"])
-        _print_ok(f"Chroma copied: turns={ch_counts['turns']}, summaries={ch_counts['summaries']}")
-    except Exception as e:
-        _print_err(f"Chroma copy failed: {e}")
-        return 1
 
     if args.delete_source:
         if not args.yes:
@@ -1517,7 +1428,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     print("lynx-memory delete — the following data will be permanently removed:")
     for label, d in targets:
-        print(f"  - {label}: {d}/db  (sqlite + chroma)")
+        print(f"  - {label}: {d}/db  (SQLite)")
 
     if not args.yes:
         try:
@@ -1985,7 +1896,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 def main() -> None:
     p = argparse.ArgumentParser(
         prog="lynx-memory",
-        description="Persistent semantic memory for Claude Code, Codex CLI, and Antigravity (AGY).",
+        description="Persistent local memory for Claude Code, Codex CLI, and Antigravity (AGY).",
     )
     p.add_argument("--version", action="version", version=f"lynx-memory {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
@@ -2034,7 +1945,7 @@ def main() -> None:
     sp = sub.add_parser("status", help="Show installation status and stats")
     sp.set_defaults(func=cmd_status)
 
-    sp = sub.add_parser("doctor", help="Check environment and Voyage API key")
+    sp = sub.add_parser("doctor", help="Check environment and local recall")
     sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser(
@@ -2059,7 +1970,7 @@ def main() -> None:
 
     sp = sub.add_parser(
         "delete",
-        help="Permanently delete memory data (sqlite + chroma) for a scope",
+        help="Permanently delete memory data (SQLite) for a scope",
     )
     sp.add_argument("--scope", required=True, choices=["project", "global", "both"])
     sp.add_argument("-y", "--yes", action="store_true", help="Skip the interactive double-confirmation")
@@ -2185,7 +2096,7 @@ def main() -> None:
                     help="Soft-delete turns the model judges to have no long-term value (same as PRUNE_NO_VALUE=1)")
     sp.set_defaults(func=cmd_resummarize)
 
-    sp = sub.add_parser("restore-pruned", help="Undo pruning: undelete + re-embed pruned turns")
+    sp = sub.add_parser("restore-pruned", help="Undo pruning: restore pruned turns")
     sp.add_argument("--store", default=None, help="Only stores whose path contains this text")
     sp.add_argument("--since", default=None, help="Only turns pruned on/after YYYY-MM-DD")
     sp.add_argument("--dry-run", action="store_true", help="Only list what would be restored")

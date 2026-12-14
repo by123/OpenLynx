@@ -8,12 +8,12 @@ These guard the contract behind the Turso guideline — bulk writes go out as a
 single statement/transaction rather than a write-per-id — by (a) asserting the
 behaviour is correct and (b) counting how many times the connection commits.
 """
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
-from unittest import mock
-
-FAKE_VEC = [0.1] * 16
+from unittest.mock import patch
 
 
 class _CommitCounter:
@@ -45,14 +45,39 @@ class BatchOpsTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _memory(self):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
+        from lynx_memory.storage import Memory
 
-            return Memory(data_dir=self.data_dir)
+        return Memory(data_dir=self.data_dir)
 
     def _add(self, m, msg):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            return m.add_turn("s1", user_msg="u:" + msg, assistant_msg="a:" + msg, cwd="/x")
+        return m.add_turn("s1", user_msg="u:" + msg, assistant_msg="a:" + msg, cwd="/x")
+
+    def test_migration_only_copies_current_schema_and_preserves_local_history(self):
+        from lynx_memory.sync import migrate_local_to_remote
+
+        class Replica(sqlite3.Connection):
+            def sync(self):
+                self.commit()
+
+        with closing(self._memory()) as mem:
+            mem.ensure_session("s1")
+            tid = self._add(mem, "port")
+            mem.add_summary("s1", "local port", 1)
+            mem.db.execute("CREATE TABLE obsolete_cache(id, value)")
+            mem.db.execute("INSERT INTO obsolete_cache VALUES (1, 'old')")
+            mem.db.commit()
+
+        def connect(path, *args, **kwargs):
+            return sqlite3.connect(path, factory=Replica)
+
+        with patch("lynx_memory.storage._libsql.connect_replica", side_effect=connect):
+            copied = migrate_local_to_remote(self.data_dir, "libsql://example.invalid", "test")
+        self.assertEqual(copied["turns"], 1)
+        self.assertEqual(copied["summaries"], 1)
+        self.assertNotIn("obsolete_cache", copied)
+        with closing(self._memory()) as mem:
+            self.assertEqual(mem.search("port", source="turns")[0]["id"], tid)
+            self.assertEqual(mem.db.execute("SELECT value FROM obsolete_cache").fetchone()[0], "old")
 
     def test_forget_turns_deletes_all_in_one_commit(self):
         m = self._memory()
@@ -96,8 +121,7 @@ class BatchOpsTest(unittest.TestCase):
         m = self._memory()
         try:
             t1, t2 = self._add(m, "t1"), self._add(m, "t2")
-            with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-                sid = m.add_summary("s1", "a summary", turn_count=2)
+            sid = m.add_summary("s1", "a summary", turn_count=2)
             deleted = m.forget_many([t1, t2, sid])
             self.assertEqual(deleted, 3)
             self.assertEqual(m.count_turns(), 0)

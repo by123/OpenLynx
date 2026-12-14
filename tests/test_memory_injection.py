@@ -10,11 +10,6 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-# Fixed embedding used for every embed_one call in these tests.
-# Cosine similarity between two identical unit vectors = 1.0,
-# so the stored turn will always score 1.0 against the query.
-FAKE_VEC = [1.0] + [0.0] * 767  # 768-dim
-
 
 class TestMemoryInjection(unittest.TestCase):
     def setUp(self):
@@ -26,19 +21,18 @@ class TestMemoryInjection(unittest.TestCase):
 
     def _store_turn(self, user_msg: str, assistant_msg: str) -> str:
         """Insert one turn into the isolated test Memory store."""
-        with patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
-            m = Memory(data_dir=self.data_dir)
-            try:
-                m.ensure_session("sess-past", cwd="/project")
-                return m.add_turn(
-                    session_id="sess-past",
-                    user_msg=user_msg,
-                    assistant_msg=assistant_msg,
-                    cwd="/project",
-                )
-            finally:
-                m.close()
+        from lynx_memory.storage import Memory
+        m = Memory(data_dir=self.data_dir)
+        try:
+            m.ensure_session("sess-past", cwd="/project")
+            return m.add_turn(
+                session_id="sess-past",
+                user_msg=user_msg,
+                assistant_msg=assistant_msg,
+                cwd="/project",
+            )
+        finally:
+            m.close()
 
     def _run_hook(self, prompt: str) -> tuple[int, str]:
         """Run on_prompt._main() with the given prompt, return (exit_code, stdout)."""
@@ -51,7 +45,6 @@ class TestMemoryInjection(unittest.TestCase):
         fake_stdout = StringIO()
 
         with (
-            patch("lynx_memory.storage._search.embed_one", return_value=FAKE_VEC),
             patch("lynx_memory.config.GLOBAL_DATA_DIR", self.data_dir),
             patch("lynx_memory.config.find_project_root", return_value=None),
             patch("lynx_memory.transcript.persist_last_turn"),

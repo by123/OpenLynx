@@ -53,7 +53,6 @@ class HookRepairs(unittest.TestCase):
         for ctx in (
             patch.dict(os.environ, SUMMARY_ENABLED="0", GOAL_GATING_ENABLED="0"),
             patch("lynx_memory.projects.register_project"),
-            patch("lynx_memory.storage._base.embed_one", return_value=[1.0, 0.0]),
         ):
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -217,11 +216,9 @@ class HookRepairs(unittest.TestCase):
             self.assertIn("SessionEnd", cli.CODEX_HOOK_COMMANDS)
             self.assertNotIn("SessionStart", cli.CODEX_HOOK_COMMANDS)
 
-    def test_local_store_no_embeddings_and_both_hook_outputs(self):
+    def test_default_local_store_and_both_hook_outputs(self):
         with (
-            patch.dict(os.environ, EMBEDDING_BACKEND="local"),
-            patch("lynx_memory.storage._base.embed_one") as index,
-            patch("lynx_memory.storage._search.embed_one") as embed,
+            patch("socket.socket.connect") as network,
             patch("lynx_memory.summarizer.subprocess.Popen") as model,
         ):
             self.write(
@@ -237,18 +234,16 @@ class HookRepairs(unittest.TestCase):
                 turn_id="t",
                 transcript_path=str(self.path),
             )
-            index.assert_not_called()
+            network.assert_not_called()
             for host in ("codex", "agy"):
                 output = hook(on_prompt, host, cwd=self.cwd, session_id="new", prompt="端口")
                 self.assertIn("APP_PORT=9527", json.dumps(output))
                 self.assertIn("local", json.dumps(output))
-            embed.assert_not_called()
+            network.assert_not_called()
             model.assert_not_called()
 
     def test_local_search_respects_source_deletion_and_threshold(self):
-        with patch.dict(os.environ, EMBEDDING_BACKEND="local"), patch(
-            "lynx_memory.storage._search.embed_one", return_value=[1.0, 0.0]
-        ) as embed:
+        with patch("socket.socket.connect") as network:
             m = Memory(self.data)
             try:
                 m.ensure_session("s", self.cwd)
@@ -262,7 +257,7 @@ class HookRepairs(unittest.TestCase):
                 self.assertIn("9527", hits[0]["text"])
                 self.assertEqual(len(m.search("端口", source="summaries")), 1)
                 self.assertEqual(m.search("completely_unrelated_zzz", min_score=0), [])
-                embed.assert_not_called()
+                network.assert_not_called()
             finally:
                 m.close()
 
@@ -279,25 +274,59 @@ class HookRepairs(unittest.TestCase):
         self.assertEqual(rc.exception.code, 0)
         self.assertEqual(out.getvalue().count("answer"), 1)
 
+    def test_init_needs_no_credentials_and_preserves_existing_settings(self):
+        env = self.data / ".env"
+        with (
+            patch.object(cli, "ENV_FILE", env),
+            patch("builtins.input", side_effect=AssertionError("unexpected credential prompt")),
+        ):
+            cli._ensure_env_file()
+            self.assertIn("TOP_K=5", env.read_text())
+            env.write_text("# keep\nSUMMARY_ENABLED=0\n")
+            cli._ensure_env_file()
+            self.assertEqual(env.read_text(), "# keep\nSUMMARY_ENABLED=0\n")
+
     def test_local_doctor_never_calls_remote(self):
         with (
-            patch.dict(os.environ, EMBEDDING_BACKEND="local", VOYAGE_API_KEY="unused"),
-            patch("lynx_memory.embeddings.embed_one") as api,
+            patch("socket.socket.connect") as api,
             patch("sys.stdout", StringIO()) as out,
         ):
             self.assertEqual(cli.cmd_doctor(None), 0)
             api.assert_not_called()
             self.assertIn("local", out.getvalue())
 
-    def test_web_settings_preserve_local_backend(self):
+    def test_web_settings_preserve_summary_backend(self):
         from fastapi.testclient import TestClient
         from lynx_memory import web
 
-        (self.data / ".env").write_text("EMBEDDING_BACKEND=local\nSUMMARY_BACKEND=claude\n")
+        (self.data / ".env").write_text("SUMMARY_BACKEND=claude\n")
         with patch.object(web, "GLOBAL_DATA_DIR", self.data):
             response = TestClient(web.create_app()).get("/api/settings").json()
-        self.assertEqual(response["embedding_backend"], "local")
         self.assertEqual(response["summary_backend"], "claude")
+
+    def test_cli_global_recall_reads_configured_replica_without_remote_access(self):
+        from lynx_memory import config
+
+        self.seed()
+        db = self.data / "db"
+        (db / "memory.db").rename(db / "sync-memory.db")
+        (self.data / ".env").write_text(
+            "OPENLYNX_SYNC_ENABLED=1\nOPENLYNX_SYNC_URL=libsql://example.invalid\nOPENLYNX_SYNC_TOKEN=test\n"
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(config, "GLOBAL_DATA_DIR", self.data),
+            patch("lynx_memory.storage._base.GLOBAL_DATA_DIR", self.data),
+            patch.object(sys, "argv", ["lynx-memory", "recall", "question", "--scope", "global"]),
+            patch("sys.stdout", StringIO()) as out,
+            patch("socket.socket.connect") as network,
+            self.assertRaises(SystemExit) as rc,
+        ):
+            cli.main()
+        self.assertEqual(rc.exception.code, 0)
+        self.assertIn("answer", out.getvalue())
+        self.assertFalse((db / "memory.db").exists())
+        network.assert_not_called()
 
     def test_local_reads_active_store_after_sync_disabled(self):
         from lynx_memory.storage import search_scoped
@@ -306,17 +335,17 @@ class HookRepairs(unittest.TestCase):
         db = self.data / "db"
         sqlite3.connect(db / "sync-memory.db").close()
         (self.data / "sync.json").write_text('{"enabled":false}')
-        hits = search_scoped("question", cwd=self.cwd, local_only=True)
+        hits = search_scoped("question", cwd=self.cwd)
         self.assertTrue(hits)
 
     def test_local_followup_scoped_to_exact_working_directory(self):
         from lynx_memory.storage import search_scoped
 
         self.seed()
-        hits = search_scoped("继续", cwd=self.cwd, local_only=True)
+        hits = search_scoped("继续", cwd=self.cwd)
         self.assertEqual(len(hits), 2)
         (self.root / "other").mkdir()
-        self.assertFalse(search_scoped("继续", cwd=str(self.root / "other"), local_only=True))
+        self.assertFalse(search_scoped("继续", cwd=str(self.root / "other")))
 
     def test_codex_no_implicit_turn_id_when_next_turn_starts(self):
         self.write(
@@ -356,28 +385,22 @@ class HookRepairs(unittest.TestCase):
     def test_local_prompt_avoids_remote_store_on_search(self):
         self.seed()
         with (
-            patch.dict(os.environ, EMBEDDING_BACKEND="local"),
             patch("lynx_memory.storage.Memory") as client,
         ):
             out = hook(on_prompt, "codex", session_id="new", cwd=self.cwd, prompt="question")
             self.assertIn("answer", json.dumps(out))
             client.assert_not_called()
 
-    def test_external_index_failure_can_retry_without_duplicate(self):
+    def test_local_save_and_replay_are_idempotent_offline(self):
         self.write(
             event("task_started", "t"),
             message("user", "question"),
             message("assistant", "answer", "final_answer"),
         )
-        with (
-            patch.dict(os.environ, EMBEDDING_BACKEND="voyage"),
-            patch(
-                "lynx_memory.storage._base.embed_one", side_effect=[RuntimeError("offline"), [1.0, 0.0]]
-            ) as embed,
-        ):
+        with patch("socket.socket.connect", side_effect=AssertionError("unexpected network")) as network:
             for _ in range(3):
                 transcript.persist_last_turn(str(self.path), "codex", self.cwd)
-            self.assertEqual(embed.call_count, 2)
+            network.assert_not_called()
         self.assertEqual(self.rows(), [("question", "answer")])
 
     def test_agy_incomplete_new_stop_does_not_revive_cancelled_turn(self):
@@ -397,7 +420,7 @@ class HookRepairs(unittest.TestCase):
         self.seed()
         from lynx_memory.storage import search_scoped
 
-        self.assertEqual(search_scoped("quest", cwd=self.cwd, local_only=True), [])
+        self.assertEqual(search_scoped("quest", cwd=self.cwd), [])
 
     def test_codex_install_keeps_other_hook_positions_and_three_second_budget(self):
         path = self.root / "config.toml"
@@ -436,7 +459,6 @@ class HookRepairs(unittest.TestCase):
             patch.object(cli, "CODEX_CONFIG_PATH", path),
             patch.object(cli, "CODEX_HOOKS_PATH", hooks),
             patch.object(cli, "AGY_HOOKS_PATH", agy),
-            patch.dict(os.environ, EMBEDDING_BACKEND="local"),
             patch("sys.stdout", StringIO()) as out,
         ):
             cli.cmd_doctor(None)

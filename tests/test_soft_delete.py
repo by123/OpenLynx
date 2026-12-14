@@ -6,9 +6,6 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
-
-FAKE_VEC = [0.1] * 16
 
 
 class SoftDeleteTest(unittest.TestCase):
@@ -20,14 +17,12 @@ class SoftDeleteTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _memory(self):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
+        from lynx_memory.storage import Memory
 
-            return Memory(data_dir=self.data_dir)
+        return Memory(data_dir=self.data_dir)
 
     def _add(self, m, msg):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            return m.add_turn("s1", user_msg="u:" + msg, assistant_msg="a:" + msg, cwd="/x")
+        return m.add_turn("s1", user_msg="u:" + msg, assistant_msg="a:" + msg, cwd="/x")
 
     def test_forget_hides_but_preserves(self):
         m = self._memory()
@@ -64,11 +59,10 @@ class SoftDeleteTest(unittest.TestCase):
         try:
             t1 = self._add(m, "alpha")
             self._add(m, "beta")
-            with mock.patch("lynx_memory.storage._search.embed_one", return_value=FAKE_VEC):
-                ids_before = {r["id"] for r in m.search("q", top_k=5, min_score=0.0)}
-                self.assertIn(t1, ids_before)
-                m.forget_turn(t1)
-                ids_after = {r["id"] for r in m.search("q", top_k=5, min_score=0.0)}
+            ids_before = {r["id"] for r in m.search("alpha", top_k=5, min_score=0.0)}
+            self.assertIn(t1, ids_before)
+            m.forget_turn(t1)
+            ids_after = {r["id"] for r in m.search("alpha", top_k=5, min_score=0.0)}
             self.assertNotIn(t1, ids_after)
         finally:
             m.close()
@@ -76,13 +70,11 @@ class SoftDeleteTest(unittest.TestCase):
     def test_reingest_revives_soft_deleted_turn(self):
         m = self._memory()
         try:
-            with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-                tid, _ = m.upsert_turn("s1", "uuid-1", "hi", "first", cwd="/x")
+            tid, _ = m.upsert_turn("s1", "uuid-1", "hi", "first", cwd="/x")
             self.assertTrue(m.forget_turn(tid))
             self.assertIsNone(m.get_turn(tid))
             # re-ingesting the same turn (changed content) un-deletes it
-            with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-                tid2, action = m.upsert_turn("s1", "uuid-1", "hi", "second", cwd="/x")
+            tid2, action = m.upsert_turn("s1", "uuid-1", "hi", "second", cwd="/x")
             self.assertEqual(tid2, tid)
             self.assertEqual(action, "update")
             self.assertIsNotNone(m.get_turn(tid))

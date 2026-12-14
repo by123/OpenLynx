@@ -61,7 +61,7 @@ class OpenLynxHomeTest(unittest.TestCase):
             legacy = root / ".claude" / "lynx-memory"
             home = root / ".openlynx"
             legacy.mkdir(parents=True)
-            (legacy / ".env").write_text("VOYAGE_API_KEY=old\n")
+            (legacy / ".env").write_text("DEEPSEEK_API_KEY=old\n")
 
             from lynx_memory import cli
 
@@ -75,7 +75,7 @@ class OpenLynxHomeTest(unittest.TestCase):
 
             self.assertTrue(changed)
             self.assertFalse(legacy.exists())
-            self.assertEqual((home / ".env").read_text(), "VOYAGE_API_KEY=old\n")
+            self.assertEqual((home / ".env").read_text(), "DEEPSEEK_API_KEY=old\n")
 
     def test_does_not_merge_when_new_home_already_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,8 +84,8 @@ class OpenLynxHomeTest(unittest.TestCase):
             home = root / ".openlynx"
             legacy.mkdir(parents=True)
             home.mkdir()
-            (legacy / ".env").write_text("VOYAGE_API_KEY=old\n")
-            (home / ".env").write_text("VOYAGE_API_KEY=new\n")
+            (legacy / ".env").write_text("DEEPSEEK_API_KEY=old\n")
+            (home / ".env").write_text("DEEPSEEK_API_KEY=new\n")
 
             from lynx_memory import cli
 
@@ -99,7 +99,7 @@ class OpenLynxHomeTest(unittest.TestCase):
 
             self.assertFalse(changed)
             self.assertTrue(legacy.exists())
-            self.assertEqual((home / ".env").read_text(), "VOYAGE_API_KEY=new\n")
+            self.assertEqual((home / ".env").read_text(), "DEEPSEEK_API_KEY=new\n")
 
     def test_install_slash_command_writes_shared_file_and_host_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:

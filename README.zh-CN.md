@@ -1,10 +1,10 @@
-# lynx-memory
+# OpenLynx
 
 [![PyPI](https://img.shields.io/pypi/v/openlynx?color=2ea44f&label=pypi)](https://pypi.org/project/openlynx/)
 [![Downloads](https://img.shields.io/pepy/dt/openlynx?color=2ea44f&label=downloads)](https://pepy.tech/project/openlynx)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](https://github.com/by123/OpenLynx/blob/main/LICENSE)
 
-[English README](./README.md)
+[English README](https://github.com/by123/OpenLynx/blob/main/README.md)
 
 OpenLynx 让 [Claude Code](https://claude.com/claude-code)、Codex 和 Antigravity
 共享长期记忆。安装对应的 hook 后，助手会保存对话，并在后续提问时收到相关片段。
@@ -23,7 +23,7 @@ Claude   : 结合你有蛋蛋（金色边牧）这个大运动量的伙伴，可
 
 | Hook | 作用 |
 | --- | --- |
-| `UserPromptSubmit` | 通过本地检索或向量检索选出相关记忆，注入当前会话。 |
+| `UserPromptSubmit` | 通过本地关键词检索选出相关记忆，注入当前会话。 |
 | `Stop` | 保存本轮对话。开启摘要时，后台任务会尝试生成本轮笔记。 |
 | `SessionEnd` | 开启摘要时，后台任务会尝试生成或更新会话笔记。 |
 
@@ -33,26 +33,40 @@ Claude   : 结合你有蛋蛋（金色边牧）这个大运动量的伙伴，可
 存储方式：
 
 - **SQLite** — 原始对话、每轮摘要、会话级摘要的真实数据源。
-- **Chroma** — 本地向量索引（turns + 摘要）。
-- **Voyage AI**（默认）或 **OpenAI** 提供文本向量化服务。本地检索无需向量。
 - **Claude**（无头 Claude Code `claude -p`，用 `SUMMARY_BACKEND=claude` 显式开启——走你自己的 Claude 登录，无需 API key），或 **OpenAI**（`gpt-4o-mini`）、**DeepSeek**（`deepseek-chat`）、**Qwen**（`qwen-turbo`）— 负责各级摘要，任选其一即可。
-- **Turso / libSQL**（可选，默认关闭）— 开启[云端同步](#云端同步)后，SQLite 数据与向量会复制到你自己的远程数据库，实现跨电脑召回。
+- **Turso / libSQL**（可选，默认关闭）— 开启[云端同步](#云端同步)后，对话和摘要会同步到你自己的远程数据库，实现跨电脑召回。
 
-## 安装
+## 安装或升级
+
+使用 Python 3.10 或更高版本。安装包名为 `openlynx`，命令名为 `lynx-memory`。
 
 ```bash
-pip install openlynx
-lynx-memory init
+python -m pip install --upgrade openlynx
+lynx-memory --version
 ```
 
-`init` 会：
+按使用的助手选择初始化命令。只使用 Codex 和 Antigravity 时，分别运行这两行即可。
+
+| 助手 | 安装或更新 hook |
+| --- | --- |
+| Codex | `lynx-memory init --target codex` |
+| Antigravity / AGY | `lynx-memory init --target agy` |
+| Claude Code（默认） | `lynx-memory init` |
+| 全部三个助手 | `lynx-memory init --target all` |
+
+**从 0.8.x 升级到 0.9.0** 时，沿用现有数据库和同步副本，无需重新导入对话或生成摘要。
+更新 hook 后重启对应助手，在 Codex 的 `/hooks` 中核对变更的命令。
+如果本地网页正在运行，在原终端按 `Ctrl+C` 停止服务，再运行 `lynx-memory web`。
+
+### 验证安装
+
+以 Claude Code 为例，首次运行 `lynx-memory init` 会完成以下步骤。
 
 1. 创建共享的 OpenLynx 主目录 `~/.openlynx/`。
-2. 使用默认 Voyage 后端时提示输入 `VOYAGE_API_KEY`。已配置本地检索时跳过这一步。
-3. 写入默认配置 `MIN_SCORE=0.7`、`SUMMARY_ENABLED=1`、`SUMMARY_BACKEND=auto`；设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 或 `QWEN_API_KEY` 以启用每轮摘要（也可之后在 Web UI ⚙ 设置面板里配置）。
-4. 备份现有的 `~/.claude/settings.json`，注入三个 hook。
-5. 把共享 commands 和 OpenLynx skill 链接到支持的宿主目录。
-6. 打印验证步骤。
+2. 写入默认配置 `MIN_SCORE=0.7`、`SUMMARY_ENABLED=1`、`SUMMARY_BACKEND=auto`；设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 或 `QWEN_API_KEY` 以启用每轮摘要（也可之后在 Web UI ⚙ 设置面板里配置）。
+3. 备份现有的 `~/.claude/settings.json`，注入三个 hook。
+4. 把共享 commands 和 OpenLynx skill 链接到支持的宿主目录。
+5. 打印验证步骤。
 
 如果旧版 `~/.claude/lynx-memory/` 存在且 `~/.openlynx/` 不存在，`init` 会先迁移到
 `~/.openlynx/` 再安装 hooks。如果两个目录都存在，OpenLynx 会使用 `~/.openlynx/`，
@@ -78,21 +92,20 @@ Claude Code 和 Codex 仍保留各自的 hook 配置文件，但 OpenLynx 可复
 lynx-memory status
 ```
 
-你应该能看到 `turns` 和 `chroma_turns` 在涨。
+新对话保存后，`turns` 计数应增加。
 
 ## 本地检索
 
-在 `~/.openlynx/.env` 中设置以下三项，hook 就能使用已有对话和摘要，无需向量 API、下载模型或启动额外的模型进程。
+记忆检索在本机完成，无需 API 密钥或下载模型。可选的摘要和目标判定可能产生服务费用。如需同时关闭 hook 的摘要和目标判定，请在 `~/.openlynx/.env` 设置以下两项。
 
 ```dotenv
-EMBEDDING_BACKEND=local
 SUMMARY_ENABLED=0
 GOAL_GATING_ENABLED=0
 ```
 
 `lynx-memory recall "数据库 端口" --limit 5` 只读查询本机记录。默认按当前目录选择项目库或全局库，加 `--scope merged` 可同时查询当前项目库和全局库。支持中文相邻双字、英文关键词和代码标识符。短句“继续”“上次呢”只取同一工作目录最近两轮。词义相近但用词不同的记录可能漏掉，可换关键词再查。
 
-本地模式按词项覆盖率和稀有程度排序，由当前会话判断相关性。候选片段会占用当前会话上下文。已有向量保留，新增记录不生成向量。本地 hook 召回和 `lynx-memory recall` 不会写入检索历史或触发远程拉取，启用同步的库读取本地副本。原有对话保存与 Turso 同步设置仍然有效。单独配置的定时任务不受这些 hook 设置控制。
+本地检索按词项覆盖率和稀有程度排序，由当前会话判断相关性。候选片段会占用当前会话上下文。本地 hook 召回和 `lynx-memory recall` 不会写入检索历史或触发远程拉取，启用同步的库读取本地副本。原有对话保存与 Turso 同步设置仍然有效。单独配置的定时任务不受这些 hook 设置控制。
 
 ## Codex CLI（跨宿主记忆）
 
@@ -130,14 +143,16 @@ Claude Code、Codex 与 AGY 共享同一份 `~/.openlynx/`（及项目级 `.lynx
 | -------------------------- | ------------------------------------------------------------------------------- |
 | `lynx-memory init`         | 安装 hooks、slash 命令与 skill 链接（`--goal "…"` 设置全局目标）。               |
 | `lynx-memory init-project` | 在当前目录创建 `.lynx-memory/` 标记，启用项目级存储（`--goal "…"` 设置项目目标）。 |
+| `lynx-memory recall "数据库端口" --limit 5` | 只读检索本地记忆。加上 `--scope merged` 可同时查询当前项目和全局库。 |
+| `lynx-memory web` | 启动[本地记忆库](#web-ui)，可用 `--no-open` 跳过自动打开浏览器。 |
 | `lynx-memory status`       | 查看数据目录、hook 注册情况、数据库统计、当前目标。                             |
 | `lynx-memory goal`         | 查看 / 设置 / 清除按 scope 划分的目标（`goal show \| set "…" \| clear`，可选 `--scope`）。 |
 | `lynx-memory worklog`      | 工作日志：`backfill`（全部历史）、`run`（最近 14 天，定时任务用它）、`status`、`show [--day D \| --project P]`、`export`。详见 [工作日志](#工作日志)。 |
 | `lynx-memory resummarize`  | 用当前后端重写所有历史的逐轮笔记和会话笔记（例如把旧模型写的历史全部换成 Claude 写）：`--jobs N` 并发，可断点续跑（已重写的自动跳过），`--what turns,sessions`，`--dry-run`。 |
-| `lynx-memory restore-pruned` | 撤销裁剪：恢复被判为无价值而删除的 turn，并重新向量化（`--store`、`--since`、`--dry-run`）。 |
+| `lynx-memory restore-pruned` | 撤销裁剪：恢复被判为无价值而删除的 turn（`--store`、`--since`、`--dry-run`）。 |
 | `lynx-memory schedule`     | 自动运行工作日志：`install [--at HH:MM …]`（默认 20:30 + 08:30）、`uninstall`、`status`、`run-now`——macOS 用 launchd，Linux 用 cron。 |
 | `lynx-memory daily`        | 汇总项目当天的对话生成日报，可选推送到手机（`--notify`、`--all`、`--project`、`--since-hours`）。 |
-| `lynx-memory doctor`       | 自检 Python、依赖、API key、`settings.json`。                                    |
+| `lynx-memory doctor`       | 自检 Python、依赖、本地召回、`settings.json`。                                    |
 | `lynx-memory merge`        | 在项目级 / 全局两个仓库之间合并记忆（`--from` / `--to` 选 `project\|global`，可选 `--dry-run`）。 |
 | `lynx-memory retag`        | 给历史 turn 回填结构化自动标签（`--scope project\|global\|both`，可选 `--dry-run` / `--limit`）。 |
 | `lynx-memory sync`         | 通过 Turso 把记忆同步到云端（`init` / `init --all` / `status` / `reconcile`）。详见 [云端同步](#云端同步)。 |
@@ -316,11 +331,9 @@ lynx-memory daily --all --notify                   # 聚合全机所有库
 | 搜索方式 | 适用场景 |
 | --- | --- |
 | 关键词 | 在提问和回复中匹配原文，适合查找报错、文件名和标识符。 |
-| 相关性 | 本地模式下按词项匹配程度排序。先应用来源、日期和标签筛选，最多显示 30 条结果。 |
-| 语义 | 使用 Voyage 或 OpenAI 向量后端时可选。查询文本会发给配置的服务商。 |
+| 相关性 | 按词项覆盖率和稀有程度排序。先应用来源、日期和标签筛选，最多显示 30 条结果。 |
 
-在侧栏**设置 → 记忆检索**选择**本地关键词（无需 API）**可启用相关性搜索。
-检索、注入、摘要和同步配置保存到 `~/.openlynx/.env`。
+两种搜索都在本机完成。在侧栏**设置 → 记忆注入**可调整注入条数和最低相关度。配置保存到 `~/.openlynx/.env`。
 要同时关闭 hook 的摘要和目标判定，请参见[本地检索](#本地检索)。
 
 **检索记录**展示已保存的历史命中。本地只读召回不会新增记录，“最常被检索”也只统计已有记录。
@@ -367,8 +380,7 @@ lynx-memory web
 - `module.feature`：当前轮对话关联的模块 / 功能域，例：`module:storage`
 - `custom`：手工补充标签，继续兼容原来的自由标签
 
-其中 `user.*` / `project.*` / `module.*` 会在 turn 落库时做一轮本地规则式自动打标；
-语义检索阶段还会按标签类型轻量重排，让 `user` 级记忆比 `module` 级记忆更容易被优先召回。
+保存对话时，本地规则会自动添加 `user.*`、`project.*` 和 `module.*` 标签。可以在网页中按标签筛选记忆。
 
 历史数据可以用下面的命令回填：
 
@@ -422,8 +434,7 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 下来。
 
 **全局**库则通过 `OPENLYNX_SYNC_*` 环境变量单独同步（同样可在设置面板里改，那里的
-**开启云端同步**开关对应 `OPENLYNX_SYNC_ENABLED`）。关系型数据和向量 embedding 都会
-同步，所以跨电脑也能直接做语义搜索，无需重新向量化。
+**开启云端同步**开关对应 `OPENLYNX_SYNC_ENABLED`）。副本更新后，即可在本机检索其他设备保存的对话。
 
 如果 hook 没能及时拿到副本锁（或远端不可达），它会把这一轮写进本地的 `db/memory.db`，避免丢数据。
 `lynx-memory sync reconcile [--dry-run]` 会把这些滞留行合并回同步副本（同一轮的新版本覆盖旧版本；
@@ -435,12 +446,10 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 
 | 变量                | 默认值                        | 用途                              |
 | ------------------- | ----------------------------- | --------------------------------- |
-| `EMBEDDING_BACKEND` | `voyage` | 可选 `local`、`voyage` 或 `openai`。本地检索无需 API 密钥。 |
-| `VOYAGE_API_KEY` | — | 仅使用 Voyage 向量后端时需要。 |
 | `TOP_K`             | `5`                           | 每次注入的最多记忆条数            |
 | `MIN_SCORE`         | `0.7`                         | 召回分数下限（0–1）                 |
-| `SUMMARY_ENABLED`   | `1`                           | 设为 `0`/`false` 关闭每轮摘要     |
-| `SUMMARY_BACKEND`   | `auto`                        | `auto`：按 OpenAI → DeepSeek → Qwen 顺序用第一个配了 key 的后端；可强制 `claude`、`openai`、`deepseek` 或 `qwen`。强制后不会回落到其他后端 |
+| `SUMMARY_ENABLED`   | `1`                           | 设为 `0` 或 `false` 可关闭自动生成的逐轮摘要和会话摘要。 |
+| `SUMMARY_BACKEND`   | `auto`                        | `auto` 按 OpenAI → DeepSeek → Qwen 顺序选择首个已配置密钥的服务。设为 `claude` 可使用 Claude Code。指定某个 API 服务后，若已配置其密钥则优先使用。 |
 | `CLAUDE_MODEL`      | `sonnet`                      | `claude` 后端：工作日志单元、项目卡、会话笔记 |
 | `CLAUDE_FAST_MODEL` | `haiku`                       | `claude` 后端：每轮笔记、目标判定 |
 | `CLAUDE_BIN`        | `PATH` 中的 `claude`          | Claude Code CLI 路径              |
@@ -453,7 +462,7 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 | `WORKLOG_EXCLUDE`   | —                             | 逗号分隔的项目路径 glob，命中的不进工作日志 |
 | `WORKLOG_INJECT_BRIEF` | `1`                        | 会话第一条提问时注入项目卡        |
 | `WORKLOG_LANG`      | 自动                          | 导出 Markdown 的标签语言 `zh` / `en` |
-| `OPENAI_API_KEY`    | —                             | 使用 OpenAI 生成摘要或向量时需要   |
+| `OPENAI_API_KEY`    | —                             | 使用 OpenAI 生成摘要时需要   |
 | `OPENAI_MODEL`      | `gpt-4o-mini`                 | OpenAI 摘要用的模型               |
 | `OPENAI_BASE_URL`   | `https://api.openai.com/v1`   | 兼容 OpenAI 协议的自定义端点      |
 | `DEEPSEEK_API_KEY`  | —                             | `SUMMARY_BACKEND=deepseek` 时必填 |
@@ -462,7 +471,7 @@ init`：基于 git remote 派生的 id 会把它绑定到同一个数据库，�
 | `QWEN_API_KEY`      | —                             | `SUMMARY_BACKEND=qwen` 时必填（也接受 `DASHSCOPE_API_KEY`） |
 | `QWEN_MODEL`        | `qwen-turbo`                  | Qwen 摘要用的模型                 |
 | `QWEN_BASE_URL`     | DashScope 兼容模式地址        | Qwen/DashScope 端点覆盖           |
-| `LYNX_MEMORY_DIR`   | `~/.openlynx`                 | SQLite + Chroma 数据目录          |
+| `LYNX_MEMORY_DIR`   | `~/.openlynx`                 | 全局记忆目录          |
 | `TURSO_API_TOKEN`   | —                             | Turso API token；`lynx-memory sync init` 用它创建各项目数据库 |
 | `TURSO_ORG`         | —                             | Turso 组织标识                    |
 | `TURSO_GROUP`       | `default`                     | 新建项目数据库所属的 Turso 分组   |
@@ -500,9 +509,8 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
 ## 隐私说明
 
 - 全局记忆默认保存在 `~/.openlynx/`，项目记忆保存在项目的 `.lynx-memory/`。
-- [本地检索](#本地检索)不调用向量服务。注入的片段会进入当前助手的上下文。
-  使用远程向量或摘要服务时，相应文本会发给配置的服务商。
-- [云端同步](#云端同步)默认关闭。启用后，记忆、摘要、标签和已有向量会同步到你配置的 Turso 数据库。
+- [本地检索](#本地检索)命中的片段会进入当前助手的上下文。使用远程摘要服务时，相应文本会发给配置的服务商。
+- [云端同步](#云端同步)默认关闭。启用后，记忆、摘要和标签会同步到你配置的 Turso 数据库。
 - 如需静态加密，可将 `LYNX_MEMORY_DIR` 指向已加密的卷。
 
 ## Roadmap
@@ -534,25 +542,32 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
   备份与恢复，独立于上面的云端同步。
 
 - [ ] **更强的自动打标签（精准 / 联想）**
-  在现有规则式 `retag` 与类型化标签体系之上，增强对对话的自动打标能力；支持在 **精准模式**（紧贴字面、便于核对）与 **联想模式**（更宽关联、利于语义召回）之间切换。
+  在现有规则式 `retag` 与类型化标签体系之上，增强对对话的自动打标能力；支持在 **精准模式**（紧贴字面、便于核对）与 **联想模式**（更宽关联、利于召回）之间切换。
 
 - [ ] **召回模式与可配置优先级**
-  在纯语义相似度之外，支持按 **召回次数**、**最相关**（相似度得分）、**最近使用**（最近命中 / 注入）等信号组合排序；提供预设模板，并允许手动调节权重或优先级规则。
+  在关键词匹配之外，支持按 **召回次数**、**最相关**（相关性得分）、**最近使用**（最近命中 / 注入）等信号组合排序；提供预设模板，并允许手动调节权重或优先级规则。
 
 ## 更新日志
 
-完整历史见 [GitHub Releases](https://github.com/by123/OpenLynx/releases)。
+[查看版本标签](https://github.com/by123/OpenLynx/tags)
 
-- **未发布** — 新版记忆库支持按助手筛选、日期热力图和本地相关性搜索。修复同步副本更新后，旧连接导致全局记忆列表和统计接口返回 HTTP 500 的问题。
-- **0.8.1** — **用量上限**（`CLAUDE_USAGE_CAP`，默认只看 `five_hour` 窗口）：从每次 `claude -p` 调用读取套餐用量，达到上限即停止调用、直到窗口重置。**裁剪无效信息**（`PRUNE_NO_VALUE=1` / `resummarize --prune`）：被判为无价值的 turn 软删除并记录，`lynx-memory restore-pruned` 可撤销。新增 `lynx-memory resummarize`：用当前后端重写所有逐轮笔记与会话笔记（并发、可续跑、分批单次提交；会话笔记原地更新并去重，按限速重算向量）。逐轮笔记现在会保留长回复的结尾。
+### 0.9.0
+
+- **本地召回**。Hook、CLI、MCP 和网页按本地文本匹配。召回无需密钥，当前助手判断哪些片段有用。可选的摘要和目标判定仍可调用模型。
+- **Codex 和 Antigravity**。Codex 按轮次保存最终回复，下一次提问时可补录延迟写入的内容。AGY 跳过取消、失败和未完成的后台任务。关闭摘要后，会话结束时也会跳过摘要生成。
+- **记忆库网页**。新增助手筛选、日期热力图和相关性排序。修复同步副本更新后全局记忆列表和统计接口可能返回 HTTP 500 的问题。
+- **笔记维护**。`resummarize` 支持并发和断点续跑，逐轮笔记保留长回复末尾。可用 `CLAUDE_USAGE_CAP` 限制 Claude 调用。启用 `PRUNE_NO_VALUE=1` 或 `resummarize --prune` 后，可用 `restore-pruned` 恢复被清理的对话。
+
+### 历史版本
+
 - **0.8.0** — **工作日志**（`lynx-memory worklog`）：把所有记忆库的历史由 Claude 总结成「项目 × 天」单元（带诚实状态的工作项、可复用知识、证据）和持续更新的项目卡；`backfill` 回填全部历史，按输入指纹增量运行，可断点续跑，单事务写入；导出 Markdown/JSON；Web UI 新增 **工作日志** 视图；会话第一条提问注入项目简报。新增 **`claude` 总结后端**（无头 `claude -p`，需显式开启），用于每轮笔记、会话笔记和目标判定（判定挪到后台进程）。**`lynx-memory schedule`** 安装每晚任务（launchd / cron），自动补跑。可靠性：后台进程调 LLM 时不再占用副本锁；`lynx-memory sync reconcile`（以及每次工作日志运行）把滞留在本地兜底库的行合并回同步副本；记忆库发现能识别只有副本的库。质量：总结前清洗 CLAUDE.md 注入、skill 正文、task-notification 等噪音，这类消息也不再触发召回；笔记改用带类型的格式（`[decision]`、`[pitfall]`、`[todo]` …）；每个会话只保留一份会话笔记，且取材于回复结尾的结论而不是开头。
 - **0.7.2** — libSQL 副本的跨进程锁；批量操作改为集合式写入。
 - **0.7.1** — turn 与摘要支持软删除，并随同步传播。
 - **0.7.0** — Web UI：每个项目一个标签页、批量删除、项目可见性。
 
-- **0.6.0** — **云端同步**（基于 Turso / libSQL 嵌入式副本）：`lynx-memory sync init` 为每个项目创建独立数据库（以 git remote 为键，保证跨电脑稳定召回），`--all` 同步本机所有仓库，关系数据与向量 embedding 一并上传。Web UI ⚙ 设置面板重排为**左侧菜单**，其中 **云端同步 (Turso)** 分区把全局库同步与项目建库两种情况分开。
+- **0.6.0** — **云端同步**（基于 Turso / libSQL 嵌入式副本）：`lynx-memory sync init` 为每个项目创建独立数据库（以 git remote 为键，保证跨电脑稳定召回），`--all` 同步本机所有仓库。Web UI ⚙ 设置面板重排为**左侧菜单**，其中 **云端同步 (Turso)** 分区把全局库同步与项目建库两种情况分开。
 - **0.5.0** — Web UI 重做：全宽卡片画廊 + 右侧详情抽屉，暖色主题；界面国际化（**默认英文**，一键切**中文**）；记忆列表支持**按日期筛选**（`/api/turns` 新增 `since` / `until`）。
 
 ## 协议
 
-MIT — 详见 [LICENSE](./LICENSE)。
+MIT — 详见 [LICENSE](https://github.com/by123/OpenLynx/blob/main/LICENSE)。

@@ -14,8 +14,6 @@ from lynx_memory import cli
 from lynx_memory.textclean import clean_user_text
 from lynx_memory.transcript import _is_agy_transcript, find_last_turn_agy
 
-FAKE_VEC = [1.0] + [0.0] * 767
-
 
 class AgyTranscriptTest(unittest.TestCase):
     def test_full_transcript_parses_user_prose_and_tools(self):
@@ -188,25 +186,23 @@ class AgyHooksTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _store_turn(self, user_msg: str, assistant_msg: str, session_id: str = "sess-past") -> str:
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
-            m = Memory(data_dir=self.data_dir)
-            try:
-                m.ensure_session(session_id, cwd="/project")
-                return m.add_turn(
-                    session_id=session_id,
-                    user_msg=user_msg,
-                    assistant_msg=assistant_msg,
-                    cwd="/project",
-                )
-            finally:
-                m.close()
+        from lynx_memory.storage import Memory
+        m = Memory(data_dir=self.data_dir)
+        try:
+            m.ensure_session(session_id, cwd="/project")
+            return m.add_turn(
+                session_id=session_id,
+                user_msg=user_msg,
+                assistant_msg=assistant_msg,
+                cwd="/project",
+            )
+        finally:
+            m.close()
 
     def _run_on_prompt_agy(self, payload: dict) -> tuple[int, str]:
         fake_stdout = StringIO()
         with (
             mock.patch.object(sys, "argv", ["lynx-memory-on-prompt", "--target", "agy"]),
-            mock.patch("lynx_memory.storage._search.embed_one", return_value=FAKE_VEC),
             mock.patch("lynx_memory.config.GLOBAL_DATA_DIR", self.data_dir),
             mock.patch("lynx_memory.config.find_project_root", return_value=None),
             mock.patch("lynx_memory.transcript.persist_last_turn"),
@@ -317,7 +313,6 @@ class AgyHooksTest(unittest.TestCase):
             mock.patch.object(sys, "argv", ["lynx-memory-on-stop", "--target", "agy"]),
             mock.patch("lynx_memory.transcript.resolve_data_dir", return_value=self.data_dir),
             mock.patch("lynx_memory.transcript.GLOBAL_DATA_DIR", self.data_dir),
-            mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC),
             mock.patch("lynx_memory.summarizer.spawn_background"),
             mock.patch("sys.stdin", StringIO(json.dumps(payload))),
             mock.patch("sys.stdout", fake_stdout),
@@ -329,12 +324,11 @@ class AgyHooksTest(unittest.TestCase):
         self.assertEqual(json.loads(fake_stdout.getvalue()), {})
 
         from lynx_memory.storage import Memory
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            m = Memory(data_dir=self.data_dir)
-            try:
-                turns = m.get_session_turns("conv-stop-1")
-            finally:
-                m.close()
+        m = Memory(data_dir=self.data_dir)
+        try:
+            turns = m.get_session_turns("conv-stop-1")
+        finally:
+            m.close()
         self.assertEqual(len(turns), 1)
         self.assertEqual(turns[0]["user_msg"], "Remember port 9527")
         self.assertEqual(turns[0]["assistant_msg"], "Got it, port 9527 is saved.")
@@ -353,7 +347,6 @@ class AgyHooksTest(unittest.TestCase):
         with (
             mock.patch.object(sys, "argv", ["lynx-memory-on-session-end", "--target", "agy"]),
             mock.patch("lynx_memory.config.resolve_data_dir", return_value=self.data_dir),
-            mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC),
             mock.patch("lynx_memory.summarizer.is_enabled", return_value=True),
             mock.patch("lynx_memory.hooks.on_session_end._spawn_worker") as spawn,
             mock.patch("sys.stdin", StringIO(json.dumps(payload))),

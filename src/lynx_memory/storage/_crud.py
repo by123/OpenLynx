@@ -81,15 +81,6 @@ class _CrudMixin:
             (turn_id, session_id, ts, cwd, user_msg, assistant_msg),
         )
         self.db.commit()
-        self._index_turn_document(
-            turn_id,
-            session_id=session_id,
-            ts=ts,
-            cwd=cwd,
-            user_msg=user_msg,
-            assistant_msg=assistant_msg,
-            action="insert",
-        )
         self.refresh_auto_tags(turn_id, user_msg=user_msg, assistant_msg=assistant_msg, cwd=cwd)
         return turn_id
 
@@ -102,10 +93,9 @@ class _CrudMixin:
         cwd: Optional[str] = None,
         *,
         revive: bool = True,
-        retry_index: bool = False,
     ) -> tuple:
         row = self.db.execute(
-            "SELECT id, ts, user_msg, assistant_msg, deleted_at FROM turns "
+            "SELECT id, user_msg, assistant_msg, deleted_at FROM turns "
             "WHERE session_id = ? AND user_uuid = ?",
             (session_id, user_uuid),
         ).fetchone()
@@ -131,14 +121,8 @@ class _CrudMixin:
                 and row["assistant_msg"].endswith("\n\n" + assistant_msg)
             )
             if row["user_msg"] == user_msg and same_reply and row["deleted_at"] is None:
-                if retry_index and not self._index_turn_document(
-                    turn_id, session_id=session_id, ts=row["ts"], cwd=cwd,
-                    user_msg=user_msg, assistant_msg=assistant_msg,
-                ):
-                    return turn_id, "skip_pending"
                 return turn_id, "skip"
-            # Re-ingesting revives a previously soft-deleted turn (deleted_at=NULL)
-            # and re-indexes it below, so it reappears in search/listings.
+            # Explicit re-ingestion can revive a soft-deleted turn.
             self.db.execute(
                 "UPDATE turns SET assistant_msg = ?, ts = ?, user_msg = ?, cwd = ?, "
                 "summary = NULL, summary_model = NULL, summary_source = NULL, summary_ts = NULL, "
@@ -148,17 +132,8 @@ class _CrudMixin:
             self.db.commit()
             action = "update"
 
-        indexed = self._index_turn_document(
-            turn_id,
-            session_id=session_id,
-            ts=ts,
-            cwd=cwd,
-            user_msg=user_msg,
-            assistant_msg=assistant_msg,
-            action=action,
-        )
         self.refresh_auto_tags(turn_id, user_msg=user_msg, assistant_msg=assistant_msg, cwd=cwd)
-        return turn_id, action if indexed else action + "_pending"
+        return turn_id, action
 
     def get_turn(self, turn_id: str) -> Optional[Dict[str, Any]]:
         row = self.db.execute(
@@ -275,25 +250,14 @@ class _CrudMixin:
         if changed is None or changed < 0:  # driver can't tell — check
             row = self.db.execute("SELECT deleted_at FROM turns WHERE id = ?", (turn_id,)).fetchone()
             changed = 1 if row is not None and row[0] is not None else 0
-        if changed:
-            try:
-                self.turns.delete(ids=[turn_id])
-            except Exception:
-                pass
         self.db.commit()
         return bool(changed)
 
     def forget_turns(self, turn_ids: List[str]) -> int:
         """Soft-delete many turns in one set-based pass.
 
-        Stamps `deleted_at` on every still-live id with one `UPDATE ... IN (...)`
-        per chunk, drops all their vectors in one batched delete, and commits
-        once — instead of an UPDATE/commit/round-trip per id. On a synced store
-        every commit propagates to the remote Turso primary, and the relational
-        UPDATE and the vector DELETE share the one libSQL connection, so the
-        whole batch lands as a single remote write. The rows, tags and
-        retrieval links are kept; reads filter `deleted_at IS NULL`. Returns how
-        many turns transitioned from live to deleted.
+        Mark live rows as deleted in batches, preserving tags and retrieval
+        links. Return the number of newly deleted turns.
         """
         ids = [i for i in dict.fromkeys(turn_ids) if i]
         if not ids:
@@ -308,12 +272,6 @@ class _CrudMixin:
                 [now, *chunk],
             )
             affected += max(cur.rowcount, 0)
-        # Drop the vectors on the SAME connection, then commit once: when synced
-        # the UPDATE + vector DELETE ride a single transaction → one remote push.
-        try:
-            self.turns.delete(ids=ids)
-        except Exception:
-            pass
         self.db.commit()
         return affected
 
@@ -326,7 +284,6 @@ class _CrudMixin:
             (sid, session_id, ts, summary, turn_count),
         )
         self.db.commit()
-        self._index_summary_document(sid, session_id=session_id, ts=ts, summary=summary)
         return sid
 
     def replace_session_summary(self, session_id: str, summary: str, turn_count: int) -> str:
@@ -352,16 +309,11 @@ class _CrudMixin:
                 f"UPDATE summaries SET deleted_at = ? WHERE id IN ({placeholders})",
                 [ts, *old_ids],
             )
-            try:
-                self.summaries.delete(ids=old_ids)
-            except Exception:
-                pass
         self.db.execute(
             "INSERT INTO summaries(id, session_id, ts, summary, turn_count) VALUES(?,?,?,?,?)",
             (sid, session_id, ts, summary, turn_count),
         )
         self.db.commit()
-        self._index_summary_document(sid, session_id=session_id, ts=ts, summary=summary)
         return sid
 
     def find_idle_agy_session(self, cwd: str, exclude_session_id: str) -> Optional[str]:
@@ -402,10 +354,6 @@ class _CrudMixin:
                 [now, *chunk],
             )
             affected += max(cur.rowcount, 0)
-        try:
-            self.summaries.delete(ids=ids)
-        except Exception:
-            pass
         self.db.commit()
         return affected
 
@@ -476,6 +424,4 @@ class _CrudMixin:
             "sessions": n_sessions,
             "turns": n_turns,
             "summaries": n_sum,
-            "chroma_turns": self.turns.count(),
-            "chroma_summaries": self.summaries.count(),
         }

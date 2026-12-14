@@ -1,25 +1,15 @@
-"""Memory base: schema, connection, chroma collections, indexing helpers."""
+"""Memory base: schema, migrations and database connections."""
 from __future__ import annotations
 
 import logging
 import os
 import sqlite3
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from ..config import GLOBAL_DATA_DIR, ensure_dirs, paths_for
-from ..embeddings import embed_one, embedding_backend
 
 logger = logging.getLogger(__name__)
-
-TAG_KIND_WEIGHTS = {
-    "user.role": 0.22,
-    "user.preference": 0.18,
-    "project.repo": 0.12,
-    "project.stack": 0.08,
-    "module.feature": 0.04,
-    "custom": 0.0,
-}
 
 # Work journal (v5): derived, claude-written summaries — see worklog.py.
 # `worklog_units` = one (project × day) unit; `work_items` = its work items and
@@ -150,16 +140,6 @@ CREATE TABLE IF NOT EXISTS goals (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
-CREATE TABLE IF NOT EXISTS turn_vectors (
-    id TEXT PRIMARY KEY,
-    dim INTEGER,
-    vec BLOB
-);
-CREATE TABLE IF NOT EXISTS summary_vectors (
-    id TEXT PRIMARY KEY,
-    dim INTEGER,
-    vec BLOB
-);
 """ + WORKLOG_SCHEMA
 
 
@@ -213,27 +193,13 @@ def _migrate_to_v2(db: sqlite3.Connection) -> None:
     )
 
 
-def _migrate_to_v3(db) -> None:
-    """Add vector tables for libSQL-synced semantic search (one source of
-    truth that travels with the DB). Harmless/unused for local Chroma stores."""
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS turn_vectors ("
-        "id TEXT PRIMARY KEY, dim INTEGER, vec BLOB)"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS summary_vectors ("
-        "id TEXT PRIMARY KEY, dim INTEGER, vec BLOB)"
-    )
-
-
 def _migrate_to_v4(db) -> None:
     """Add `deleted_at` for soft-delete (NULL = live, a timestamp = hidden).
 
     Soft-deletes are plain UPDATEs, so on a synced store they ride the libSQL
     embedded-replica write path and propagate to the remote Turso primary just
     like any other write — no separate push step. The row (and its tags /
-    retrieval-hit links) is kept; only the vector is dropped so it stops
-    surfacing in semantic search. Every read path filters `deleted_at IS NULL`.
+    retrieval-hit links) is kept. Reads filter on deleted_at IS NULL.
     """
     for table in ("turns", "summaries"):
         cols = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -255,7 +221,7 @@ def _migrate_to_v5(db) -> None:
 _MIGRATIONS = {
     1: _migrate_to_v1,
     2: _migrate_to_v2,
-    3: _migrate_to_v3,
+    # Version 3 is retired. Preserve numbering for existing stores.
     4: _migrate_to_v4,
     5: _migrate_to_v5,
 }
@@ -402,10 +368,8 @@ class _MemoryBase:
         self.data_dir = data_dir or GLOBAL_DATA_DIR
         paths = paths_for(self.data_dir)
         ensure_dirs(self.data_dir)
-        paths["chroma_dir"].mkdir(parents=True, exist_ok=True)
 
         self.db_path = paths["db_path"]
-        self.chroma_dir = paths["chroma_dir"]
 
         # Cross-process lock for the libSQL replica. Short-lived hook/CLI
         # processes hold it for their whole lifetime (`hold_replica_lock=True`)
@@ -429,9 +393,7 @@ class _MemoryBase:
                 # migrations read it (writes go to the primary, reads are local)
                 self.db.commit()
                 self.db.sync()
-        # migrations are cheap (a local user_version read) and only write on a
-        # real upgrade, so run them every open — this lets a new migration (e.g.
-        # v3 vector tables) reach an already-initialized synced replica.
+        # Check for schema upgrades whenever an existing store is opened.
         migrated = _apply_migrations(self.db)
         self.db.commit()
         if self.synced and (init_schema or migrated):
@@ -447,28 +409,6 @@ class _MemoryBase:
             _release_replica_lock(self._replica_lock_fd)
             self._replica_lock_fd = None
 
-        if self.synced:
-            # vectors live in Turso (sync) — brute-force cosine, no Chroma.
-            from ._libsql import LibsqlVectorCollection
-
-            self.chroma = None
-            self.turns = LibsqlVectorCollection(self.db, "turn")
-            self.summaries = LibsqlVectorCollection(self.db, "summary")
-        else:
-            import chromadb
-            from chromadb.config import Settings
-
-            self.chroma = chromadb.PersistentClient(
-                path=str(self.chroma_dir),
-                settings=Settings(anonymized_telemetry=False),
-            )
-            self.turns = self.chroma.get_or_create_collection(
-                "turns", embedding_function=None, metadata={"hnsw:space": "cosine"}
-            )
-            self.summaries = self.chroma.get_or_create_collection(
-                "summaries", embedding_function=None, metadata={"hnsw:space": "cosine"}
-            )
-
     def _open_db(self, *, read_only_replica: bool = False) -> "tuple[bool, bool]":
         """Open self.db. Returns (synced, init_schema).
 
@@ -483,8 +423,7 @@ class _MemoryBase:
         with the global env vars). Unconfigured stores stay on local sqlite3, so
         the feature is fully opt-in per store.
 
-        To keep the latency-sensitive read path (on_prompt) fast, a remote pull
-        happens at most once per OPENLYNX_SYNC_INTERVAL seconds (default 60),
+        A remote pull happens at most once per OPENLYNX_SYNC_INTERVAL (default 60 seconds),
         tracked by a sentinel file's mtime; other opens read the local replica.
         """
         import time
@@ -590,57 +529,3 @@ class _MemoryBase:
         self.db.close()
         _release_replica_lock(getattr(self, "_replica_lock_fd", None))
         self._replica_lock_fd = None
-
-    # ---- chroma indexing helpers (used by turns/summaries CRUD) ----
-    def _index_turn_document(
-        self,
-        turn_id: str,
-        *,
-        session_id: str,
-        ts: float,
-        cwd: Optional[str],
-        user_msg: str,
-        assistant_msg: str,
-        action: str = "upsert",
-    ) -> bool:
-        if embedding_backend() == "local":
-            return True
-        doc = f"User: {user_msg}\n\nAssistant: {assistant_msg}"
-        meta = {"session_id": session_id, "ts": ts, "cwd": cwd or ""}
-        try:
-            vec = embed_one(doc, input_type="document")
-            if action == "insert":
-                self.turns.add(ids=[turn_id], embeddings=[vec], documents=[doc], metadatas=[meta])
-            else:
-                self.turns.upsert(
-                    ids=[turn_id],
-                    embeddings=[vec],
-                    documents=[doc],
-                    metadatas=[meta],
-                )
-            return True
-        except Exception:
-            logger.exception("turn indexing failed for %s", turn_id)
-            return False
-
-    def _index_summary_document(
-        self, summary_id: str, *, session_id: str, ts: float, summary: str
-    ) -> None:
-        if embedding_backend() == "local":
-            return
-        try:
-            vec = embed_one(summary, input_type="document")
-            self.summaries.add(
-                ids=[summary_id],
-                embeddings=[vec],
-                documents=[summary],
-                metadatas=[{"session_id": session_id, "ts": ts}],
-            )
-        except Exception:
-            logger.exception("summary indexing failed for %s", summary_id)
-
-    @staticmethod
-    def _tag_weight_for_kinds(kinds: List[str]) -> float:
-        if not kinds:
-            return 0.0
-        return max(TAG_KIND_WEIGHTS.get(kind, 0.0) for kind in kinds)

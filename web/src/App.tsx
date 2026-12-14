@@ -71,7 +71,6 @@ export default function App() {
     [scopes, scope],
   );
   const project = activeScope?.kind === "project" ? activeScope.name : t("scope.all");
-  const local = scopes?.embedding_backend === "local";
   const navigation = { memory: Stack, retrieval: ClockCounterClockwise, worklog: BookOpenText };
 
   useEffect(() => {
@@ -128,7 +127,7 @@ export default function App() {
           <span className="crumb">{t("view." + lens)}</span>
           {lens !== "worklog" && activeScope && <><CaretRight size={13} /><strong>{project}</strong></>}
           <div className="utilities">
-            {scopes && <span className="backend">{local ? t("local") : scopes.embedding_backend}</span>}
+            {scopes && <span className="backend">{t("local")}</span>}
             <button className="icon-btn" onClick={refresh} aria-label={t("refresh")} title={t("refresh")}><ArrowClockwise /></button>
             <button className="icon-btn lang" onClick={() => setLang(lang === "en" ? "zh" : "en")}
               title={t("lang.title")} aria-label={t("lang.title")}>{lang === "en" ? "中" : "EN"}</button>
@@ -140,7 +139,7 @@ export default function App() {
         </header>
         {error && <div className="error">{error} <button className="link" onClick={reloadScopes}>{t("retry")}</button></div>}
         {lens === "worklog" ? <WorklogView key={refreshKey} /> : activeScope ? (
-          <MemoryGrid key={scope + lens} scope={scope} lens={lens} project={project} local={local}
+          <MemoryGrid key={scope + lens} scope={scope} lens={lens} project={project}
             refreshKey={refreshKey} onSelect={setSelection} onCountsChanged={reloadScopes} />
         ) : !error && <div className="empty">{t("loading")}</div>}
       </section>

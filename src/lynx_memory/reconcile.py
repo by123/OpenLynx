@@ -16,15 +16,13 @@ recall, the Web UI and every summary built from the replica.
     *content* (user/assistant text, ts, cwd) is copied onto the replica row —
     the replica's note, tags and deletion state are kept; a row already
     deleted in the replica stays deleted. Identical copies are skipped.
-  - their sessions, session summaries, tags and (from the local Chroma index)
-    vectors come along.
+  - their sessions, session summaries, and tags come along.
 Everything is written in one transaction with one commit (one remote push).
 `memory.db` itself is never modified, so re-running is a no-op.
 """
 from __future__ import annotations
 
 import sqlite3
-import struct
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -56,27 +54,7 @@ def _upsert(conn, table: str, cols: List[str], rows: List[tuple], conflict: Opti
         )
 
 
-def _chroma_vectors(chroma_dir: Optional[Path], collection: str, ids: List[str]) -> List[tuple]:
-    if not chroma_dir or not ids or not Path(chroma_dir).exists():
-        return []
-    try:
-        import chromadb
-        from chromadb.config import Settings
-
-        cli = chromadb.PersistentClient(path=str(chroma_dir), settings=Settings(anonymized_telemetry=False))
-        got = cli.get_collection(collection).get(ids=ids, include=["embeddings"])
-    except Exception:
-        return []
-    out = []
-    embs = got.get("embeddings")
-    embs = [] if embs is None else list(embs)
-    for i, vec in zip(list(got.get("ids") or []), embs):
-        vals = [float(x) for x in vec]
-        out.append((i, len(vals), struct.pack(f"<{len(vals)}f", *vals)))
-    return out
-
-
-def reconcile_rows(local, target, *, chroma_dir: Optional[Path] = None, dry_run: bool = False,
+def reconcile_rows(local, target, *, dry_run: bool = False,
                    replica_created: Optional[float] = None) -> Dict:
     """Plan (and unless dry_run, apply) the merge of `local` into `target`.
 
@@ -170,13 +148,6 @@ def reconcile_rows(local, target, *, chroma_dir: Optional[Path] = None, dry_run:
                 _upsert(target, "tags", tg, [tuple(r) for r in local.execute(
                     f"SELECT {','.join(tg)} FROM tags WHERE name IN ({ph2})", names).fetchall()], None)
             _upsert(target, "turn_tags", tt, [tuple(r) for r in tag_rows], None)
-        if _cols(target, "turn_vectors"):
-            vecs = _chroma_vectors(chroma_dir, "turns", ins_ids)
-            _upsert(target, "turn_vectors", ["id", "dim", "vec"], vecs, "id")
-            res["vectors"] = len(vecs)
-    if sum_rows and _cols(target, "summary_vectors"):
-        sid = [r[s_cols.index("id")] for r in sum_rows]
-        _upsert(target, "summary_vectors", ["id", "dim", "vec"], _chroma_vectors(chroma_dir, "summaries", sid), "id")
     return res
 
 
@@ -198,7 +169,7 @@ def reconcile_store(data_dir: Path, *, dry_run: bool = False) -> Dict:
             if not mem.synced:
                 return {"skipped": "store not synced right now"}
             born = getattr(replica.stat(), "st_birthtime", None)  # macOS/BSD only
-            res = reconcile_rows(local, mem.db, chroma_dir=paths["chroma_dir"], dry_run=dry_run,
+            res = reconcile_rows(local, mem.db, dry_run=dry_run,
                                  replica_created=born)
             if not dry_run and (res.get("inserted") or res.get("updated") or res.get("summaries")):
                 mem.db.commit()

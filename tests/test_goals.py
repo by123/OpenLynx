@@ -8,8 +8,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-FAKE_VEC = [0.1] * 16
-
 
 class GoalCrudTest(unittest.TestCase):
     def setUp(self):
@@ -20,10 +18,9 @@ class GoalCrudTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _memory(self):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
+        from lynx_memory.storage import Memory
 
-            return Memory(data_dir=self.data_dir)
+        return Memory(data_dir=self.data_dir)
 
     def test_set_get_clear_goal(self):
         m = self._memory()
@@ -60,7 +57,7 @@ class GoalCrudTest(unittest.TestCase):
         finally:
             m.close()
 
-    def test_get_goal_text_reads_without_chroma(self):
+    def test_get_goal_text_reads_directly(self):
         from lynx_memory import goals
 
         # No DB yet → None.
@@ -117,14 +114,13 @@ class EvaluateTurnRelevanceTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _set_goal(self, text):
-        with mock.patch("lynx_memory.storage._base.embed_one", return_value=FAKE_VEC):
-            from lynx_memory.storage import Memory
+        from lynx_memory.storage import Memory
 
-            m = Memory(data_dir=self.data_dir)
-            try:
-                m.set_goal(text)
-            finally:
-                m.close()
+        m = Memory(data_dir=self.data_dir)
+        try:
+            m.set_goal(text)
+        finally:
+            m.close()
 
     def test_store_when_no_goal(self):
         from lynx_memory import goals

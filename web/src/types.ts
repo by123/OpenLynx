@@ -1,6 +1,6 @@
 /** A scope id: "global", the legacy "project" alias, or a discovered project's hash id. */
 export type Scope = string;
-export type SearchMode = "keyword" | "semantic";
+export type SearchMode = "keyword" | "relevance";
 
 /** Which lens the workspace is browsing through. */
 export type Lens = "memory" | "retrieval" | "worklog";
@@ -126,7 +126,7 @@ export interface ScopeInfo {
   dir: string;
   /** Project root (parent of the marker), or null for global. */
   root: string | null;
-  /** SQLite row count (no Chroma open). */
+  /** SQLite row count. */
   turn_count: number;
   hidden: boolean;
   /** True for the project rooted at the server's cwd. */
@@ -134,7 +134,6 @@ export interface ScopeInfo {
 }
 
 export interface ScopesResponse {
-  embedding_backend: string;
   summary_enabled: boolean;
   global_dir: string;
   cwd: string;
@@ -164,16 +163,12 @@ export interface AppSettings {
   scope: string;
   summary_backend: string;
   openai_api_key_set: boolean;
-  voyage_api_key_set: boolean;
   deepseek_api_key_set: boolean;
   qwen_api_key_set: boolean;
   openai_model: string;
   openai_base_url: string;
   deepseek_model: string;
   qwen_model: string;
-  embedding_backend: string;
-  openai_embedding_model: string;
-  voyage_model: string;
   // cloud sync (Turso)
   sync_enabled: boolean;
   turso_org: string;
@@ -183,13 +178,11 @@ export interface AppSettings {
   sync_token_set: boolean;
   // actual key values returned from server and sent on save
   openai_api_key_value?: string;
-  voyage_api_key_value?: string;
   deepseek_api_key_value?: string;
   qwen_api_key_value?: string;
   turso_api_token_value?: string;
   sync_token_value?: string;
   openai_api_key?: string;
-  voyage_api_key?: string;
   deepseek_api_key?: string;
   qwen_api_key?: string;
   turso_api_token?: string;
