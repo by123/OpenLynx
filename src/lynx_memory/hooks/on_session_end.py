@@ -1,11 +1,7 @@
 """Session-summary hook.
 
-Claude Code: registered as `SessionEnd` — `session_id` in stdin is the session
-that just ended; we summarize it.
-
-Codex CLI: registered as `SessionStart` — `session_id` is the *new* session
-about to begin (Codex has no SessionEnd event). We instead summarize the most
-recent unsummarized session in the DB.
+Claude Code and Codex dispatch their own SessionEnd. AGY SessionStart can
+queue an idle AGY session in the same directory, without declaring it closed.
 
 The hook itself only picks the session and detaches a worker
 (`python -m lynx_memory.hooks.on_session_end --worker <data_dir> <session_id>`)
@@ -19,7 +15,6 @@ import os
 import subprocess
 import sys
 import traceback
-from typing import Optional
 
 from ._log import log
 
@@ -110,17 +105,21 @@ def _summarize(conversation: str, goal=None) -> str:
     return (out or "").strip()
 
 
-def summarize_session(data_dir, session_id: str) -> int:
+def summarize_session(data_dir, session_id: str, *, close_session: bool = False) -> int:
     """Worker body: read → (store closed) → LLM → write. Returns an exit code."""
     from ..config import load_env
     from ..storage import Memory
     from ..summarizer import is_enabled
 
     load_env(data_dir)
-    if not is_enabled():  # SUMMARY_ENABLED=0 switches off every LLM summary
+    if not close_session and not is_enabled():
         return 0
     mem = Memory(data_dir=data_dir)
     try:
+        if close_session:
+            mem.end_session(session_id)
+        if not is_enabled():
+            return 0
         turns = mem.get_session_turns(session_id)
         goal = (mem.get_goal() or {}).get("text")
         notes = {}
@@ -146,11 +145,11 @@ def summarize_session(data_dir, session_id: str) -> int:
     return 0
 
 
-def _spawn_worker(data_dir, session_id: str) -> None:
+def _spawn_worker(data_dir, session_id: str, *, close_session: bool = False) -> None:
     try:
         subprocess.Popen(
             [sys.executable, "-m", "lynx_memory.hooks.on_session_end", "--worker",
-             str(data_dir), session_id],
+             str(data_dir), session_id] + (["--close-session"] if close_session else []),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -161,48 +160,74 @@ def _spawn_worker(data_dir, session_id: str) -> None:
         log(f"[on_session_end] spawn failed: {e}")
 
 
+def _emit_empty(target: str) -> None:
+    if target == "agy":
+        sys.stdout.write("{}")
+
+
+def _extract_cwd(data: dict) -> str:
+    cwd = data.get("cwd") or ""
+    if not cwd:
+        ws = data.get("workspacePaths")
+        if isinstance(ws, list) and ws:
+            cwd = ws[0] or ""
+    return str(cwd)
+
+
 def _main() -> int:
-    if os.environ.get("LYNX_MEMORY_NO_HOOK"):
-        return 0
     target = _parse_target()
+    if os.environ.get("LYNX_MEMORY_NO_HOOK"):
+        _emit_empty(target)
+        return 0
     try:
         data = json.load(sys.stdin)
     except Exception:
+        _emit_empty(target)
         return 0
 
-    incoming_session_id = data.get("session_id") or ""
-    cwd = data.get("cwd") or ""
+    if not isinstance(data, dict):
+        _emit_empty(target)
+        return 0
+
+    incoming_session_id = data.get("session_id") or data.get("conversationId") or ""
+    if target == "agy":
+        root_id = data.get("rootConversationId") or ""
+        if root_id and incoming_session_id and root_id != incoming_session_id:
+            _emit_empty(target)
+            return 0
+
+    if not incoming_session_id or (target == "codex" and data.get("hook_event_name") != "SessionEnd"):
+        # An old Codex SessionStart registration may still be installed.
+        _emit_empty(target)
+        return 0
+    cwd = _extract_cwd(data)
 
     try:
         from ..config import load_env, resolve_data_dir
-        from ..storage import Memory
+        from ..summarizer import is_enabled
 
         data_dir = resolve_data_dir(cwd)
         load_env(data_dir)
+        session_id = incoming_session_id
+        if target == "agy":
+            session_id = None
+            if cwd and is_enabled():
+                from ..storage import Memory
 
-        session_id: Optional[str]
-        mem = Memory(data_dir=data_dir)
-        try:
-            # Codex fires SessionStart for the *new* session — summarize the
-            # previous one instead.
-            if target == "codex":
-                session_id = mem.find_unsummarized_session(
-                    exclude_session_id=incoming_session_id, min_turns=2
-                )
-            else:
-                session_id = incoming_session_id or None
+                mem = Memory(data_dir=data_dir, lock_timeout=1.0)
+                try:
+                    session_id = mem.find_idle_agy_session(cwd, incoming_session_id)
+                finally:
+                    mem.close()
             if session_id:
-                mem.end_session(session_id)
-        finally:
-            mem.close()
-
-        from ..summarizer import is_enabled
-
-        if session_id and is_enabled():
-            _spawn_worker(data_dir, session_id)
+                _spawn_worker(data_dir, session_id)
+        else:
+            _spawn_worker(data_dir, session_id, close_session=True)
     except Exception as e:
         log(f"[on_session_end] ERROR: {e}\n{traceback.format_exc()}")
+        _emit_empty(target)
         return 0
+    _emit_empty(target)
     return 0
 
 
@@ -211,7 +236,8 @@ def main() -> None:
         from pathlib import Path
 
         try:
-            sys.exit(summarize_session(Path(sys.argv[2]), sys.argv[3]))
+            sys.exit(summarize_session(Path(sys.argv[2]), sys.argv[3],
+                                       close_session="--close-session" in sys.argv[4:]))
         except Exception as e:
             log(f"[on_session_end] worker ERROR: {e}\n{traceback.format_exc()}")
             sys.exit(1)

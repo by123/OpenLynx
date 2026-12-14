@@ -37,7 +37,15 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")))
 CODEX_CONFIG_PATH = CODEX_HOME / "config.toml"
 CODEX_HOOKS_PATH = CODEX_HOME / "hooks.json"
 
-SUPPORTED_TARGETS = ("claude_code", "codex")
+# Antigravity (AGY) integration — shared by Antigravity CLI (`agy`), App, and IDE.
+# Global customizations live under ~/.gemini/config/.
+AGY_CONFIG_DIR = Path(
+    os.environ.get("AGY_CONFIG_DIR", os.path.expanduser("~/.gemini/config"))
+)
+AGY_HOOKS_PATH = AGY_CONFIG_DIR / "hooks.json"
+AGY_SKILLS_DIR = AGY_CONFIG_DIR / "skills"
+
+SUPPORTED_TARGETS = ("claude_code", "codex", "agy")
 
 
 def paths_for(data_dir: Path) -> dict:

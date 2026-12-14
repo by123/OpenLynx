@@ -1,9 +1,18 @@
-"""Shared transcript parsing + turn persistence for Stop / UserPromptSubmit hooks."""
+"""Shared transcript parsing + turn persistence for Stop / UserPromptSubmit / PreInvocation hooks."""
+import hashlib
 import json
+import tempfile
 import os
+import re
 
 from .config import GLOBAL_DATA_DIR, load_env, paths_for, resolve_data_dir
 from .storage import Memory
+
+_AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_META_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?(?:</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|\Z)",
+    re.S,
+)
 
 
 def read_transcript(path: str) -> list:
@@ -188,94 +197,246 @@ def _codex_apply_patch_text(payload: dict) -> str:
     return f"**Tool: apply_patch**\n\n```diff\n{text}\n```"
 
 
-def find_last_turn_codex(msgs: list) -> tuple:
-    """Codex rollout JSONL → (user_text, user_uuid, asst_text, asst_uuid, had_prose).
+def find_last_turn_codex(msgs: list, turn_id: str = "", last_assistant_message: str = "") -> tuple:
+    """Read one completed Codex turn. Stop can precede the rollout's final flush."""
+    empty = (None, None, None, None, False)
+    current_id = ""
+    user = ""
+    user_idx = 0
+    legacy = []
+    tools = []
+    final = ""
+    commentary = False
+    previous = empty
 
-    Codex line shape: {"type": "response_item", "payload": {"type": "message",
-    "role": "user|assistant|developer", "content": [...]}, "timestamp": "..."}.
-    Each turn has a stable `turn_id` exposed via `event_msg` lines (task_started,
-    task_complete) — we use it as the UUID for both halves of the turn.
+    def result():
+        if not user or (turn_id and current_id and current_id != turn_id):
+            return empty
+        tid = current_id or turn_id or f"codex-idx{user_idx}"
+        prose = [final] if final else legacy
+        if not prose and (commentary or not tools):
+            return empty
+        return user, f"{tid}:user", "\n\n".join(prose + tools), f"{tid}:assistant", bool(prose)
 
-    Walking backward, we pick the last *real* user prompt: skip developer role
-    and skip the env-context user message that Codex injects on session start
-    (its text starts with "<environment_context>").
+    for i, msg in enumerate(msgs):
+        payload = msg.get("payload") or {}
+        kind = payload.get("type")
+        tid = payload.get("turn_id") or ""
+        if msg.get("type") == "event_msg" and kind == "turn_aborted":
+            user = ""
+            continue
+        boundary = (msg.get("type") == "event_msg" and kind == "task_started") or (
+            msg.get("type") == "turn_context" and tid and tid != current_id
+        )
+        if boundary:
+            candidate = result()
+            if candidate[0]:
+                previous = candidate
+            user, final, legacy, tools, commentary = "", "", [], [], False
+            current_id = tid
+            continue
+        if tid and not current_id:
+            current_id = tid
+        if msg.get("type") == "event_msg" and kind == "task_complete":
+            if not tid or tid == current_id:
+                final = final or payload.get("last_agent_message") or ""
+            continue
+        if msg.get("type") != "response_item":
+            continue
+        if kind == "message":
+            text, blocks = _codex_text(payload.get("content"))
+            if payload.get("role") == "user":
+                if not text or text.lstrip().startswith((
+                    "<environment_context", "<codex_internal_context",
+                    "<send_user_message_question_reply", "# AGENTS.md instructions", "<skill>",
+                )):
+                    continue
+                if final or legacy or tools:
+                    candidate = result()
+                    if candidate[0]:
+                        previous = candidate
+                    current_id = tid
+                    final, legacy, tools, commentary = "", [], [], False
+                user, user_idx = text, i
+            elif payload.get("role") == "assistant" and user:
+                if payload.get("phase") == "commentary":
+                    commentary = True
+                elif payload.get("phase") == "final_answer":
+                    final = text
+                elif text:
+                    legacy.append(text)
+                if blocks:
+                    tools.append(blocks)
+        elif user:
+            patch = _codex_apply_patch_text(payload)
+            if patch:
+                tools.append(patch)
+
+    if last_assistant_message and not final and (not turn_id or turn_id == current_id):
+        final = last_assistant_message
+    candidate = result()
+    if candidate[0] or turn_id:
+        return candidate
+    return previous
+
+
+def _is_agy_transcript(path: str, msgs: list | None = None) -> bool:
+    """Antigravity (AGY) transcripts live under ~/.gemini/antigravity*/brain/.../transcript*.jsonl."""
+    norm = (path or "").replace("\\", "/")
+    if "/.gemini/antigravity" in norm or "/.system_generated/logs/transcript" in norm:
+        return True
+    if msgs:
+        for m in msgs:
+            if (
+                isinstance(m, dict)
+                and m.get("type") in ("USER_INPUT", "PLANNER_RESPONSE")
+                and "step_index" in m
+            ):
+                return True
+    return False
+
+
+def _agy_extract_user_text(raw: str) -> str:
+    """Extract human text from an AGY USER_INPUT step's content."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    m = _AGY_USER_REQ_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    return _AGY_META_RE.sub("", raw).strip()
+
+
+def _agy_arg_str(args: dict, key: str, compact_encoded: bool) -> str:
+    val = args.get(key)
+    if val is None:
+        return ""
+    if compact_encoded and isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except Exception:
+            pass
+    return str(val)
+
+
+def _agy_args_are_compact(args: dict) -> bool:
+    """Compact transcript.jsonl JSON-encodes every tool arg value as a string."""
+    for key in ("Path", "CommandLine"):
+        v = args.get(key)
+        if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            return True
+    return False
+
+
+def _format_agy_tool_call(tc: dict) -> str:
+    """Return AGY tool calls with code-bearing inputs preserved."""
+    name = str(tc.get("name") or "")
+    raw_args = tc.get("args")
+    if not isinstance(raw_args, dict):
+        return f"[tool_use: {name}]"
+
+    compact = _agy_args_are_compact(raw_args)
+    title = f"**Tool: {name or 'tool_use'}**"
+    file_path = _agy_arg_str(raw_args, "Path", compact)
+    file_line = f"\nFile: `{file_path}`" if file_path else ""
+
+    if name == "write_file":
+        if "Content" in raw_args and raw_args.get("Content") is not None:
+            content = _agy_arg_str(raw_args, "Content", compact)
+            return f"{title}{file_line}\n\n{_write_diff(content)}"
+
+    if name == "edit_file":
+        raw_edits = raw_args.get("Edits")
+        if isinstance(raw_edits, str) and raw_edits.lstrip().startswith("["):
+            try:
+                raw_edits = json.loads(raw_edits)
+            except Exception:
+                raw_edits = None
+        if isinstance(raw_edits, list):
+            parts = [f"{title}{file_line}"]
+            for idx, edit in enumerate(raw_edits, start=1):
+                if not isinstance(edit, dict):
+                    continue
+                old_text = str(edit.get("Target") or "")
+                new_text = str(edit.get("Replacement") or "")
+                parts.append(f"Edit {idx}\n\n{_edit_diff(old_text, new_text)}")
+            if len(parts) > 1:
+                return "\n\n".join(parts)
+
+        if "Target" in raw_args or "Replacement" in raw_args:
+            old_text = _agy_arg_str(raw_args, "Target", compact)
+            new_text = _agy_arg_str(raw_args, "Replacement", compact)
+            return f"{title}{file_line}\n\n{_edit_diff(old_text, new_text)}"
+
+    if name == "run_command":
+        cmd = _agy_arg_str(raw_args, "CommandLine", compact)
+        if cmd:
+            return f"{title}\n\n{_markdown_code_block(cmd, 'bash')}"
+
+    return f"[tool_use: {name}]"
+
+
+def find_last_turn_agy(msgs: list, *, allow_previous: bool = True) -> tuple:
+    """Antigravity (AGY) transcript JSONL → (user_text, user_uuid, asst_text, asst_uuid, had_prose).
+
+    AGY line shape:
+      - User prompt: {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>..."}
+      - Model reply: {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "...", "tool_calls": [...]}
+      - System steps (e.g. injected <memory>): {"type": "SYSTEM_MESSAGE", ...} (ignored)
+
+    On `PreInvocation` of turn N+1, AGY has already appended the new `USER_INPUT`
+    with no `PLANNER_RESPONSE` after it yet. Skipping trailing `USER_INPUT` steps
+    that have no assistant response lets `on_prompt`'s safety-net persist check
+    the previous completed turn cleanly (and dedup via state_path in <1ms).
     """
-    last_user_idx = None
-    user_text = None
-    last_user_turn_id = None
-
+    end_idx = len(msgs)
     for i in range(len(msgs) - 1, -1, -1):
         m = msgs[i]
-        if m.get("type") != "response_item":
+        if m.get("type") != "USER_INPUT":
             continue
-        p = m.get("payload") or {}
-        if p.get("type") != "message" or p.get("role") != "user":
+        user_text = _agy_extract_user_text(m.get("content", ""))
+        if not user_text:
             continue
-        text, _ = _codex_text(p.get("content", ""))
-        if not text:
-            continue
-        stripped = text.lstrip()
-        if stripped.startswith("<environment_context>"):
-            continue
-        user_text = text
-        last_user_idx = i
-        break
 
-    if last_user_idx is None:
-        return None, None, None, None, False
+        text_parts: list[str] = []
+        tool_parts: list[str] = []
+        last_a_uuid = None
+        for j in range(i + 1, end_idx):
+            am = msgs[j]
+            if am.get("type") != "PLANNER_RESPONSE":
+                continue
+            prose = (am.get("content") or "").strip()
+            tcs = am.get("tool_calls") or []
+            formatted_tools = [
+                _format_agy_tool_call(tc)
+                for tc in tcs
+                if isinstance(tc, dict)
+            ]
+            if prose:
+                text_parts.append(prose)
+            if formatted_tools:
+                tool_parts.extend(formatted_tools)
+            if prose or formatted_tools:
+                a_step = am.get("step_index")
+                last_a_uuid = f"agy-step-{a_step if a_step is not None else j}:assistant"
 
-    # Find the turn_id by scanning forward for a turn_context / event_msg.
-    for j in range(last_user_idx, len(msgs)):
-        m = msgs[j]
-        p = m.get("payload") or {}
-        tid = p.get("turn_id")
-        if tid:
-            last_user_turn_id = tid
-            break
-    if last_user_turn_id is None:
-        # Fallback: scan backward.
-        for j in range(last_user_idx - 1, -1, -1):
-            p = (msgs[j].get("payload") or {})
-            if p.get("turn_id"):
-                last_user_turn_id = p["turn_id"]
+        if last_a_uuid is None:
+            if not allow_previous:
                 break
-    if last_user_turn_id is None:
-        last_user_turn_id = f"codex-idx{last_user_idx}"
-
-    text_parts: list[str] = []
-    tool_parts: list[str] = []
-    last_a_turn_id = None
-    for j in range(last_user_idx + 1, len(msgs)):
-        m = msgs[j]
-        if m.get("type") != "response_item":
-            continue
-        p = m.get("payload") or {}
-        payload_type = p.get("type")
-        if payload_type == "message" and p.get("role") == "assistant":
-            t, tools = _codex_text(p.get("content", ""))
-            if t:
-                text_parts.append(t)
-            if tools:
-                tool_parts.append(tools)
-            last_a_turn_id = p.get("turn_id") or last_user_turn_id
+            # This USER_INPUT has no assistant reply yet (e.g. PreInvocation of a
+            # brand-new turn); continue walking backward for the previous turn.
+            end_idx = i
             continue
 
-        patch_text = _codex_apply_patch_text(p)
-        if patch_text:
-            tool_parts.append(patch_text)
-            last_a_turn_id = p.get("turn_id") or last_user_turn_id
+        u_step = m.get("step_index")
+        user_uuid = f"agy-step-{u_step if u_step is not None else i}:user"
+        had_prose = bool(text_parts)
+        asst_parts = text_parts + tool_parts if had_prose else tool_parts
+        asst_text = "\n\n".join(asst_parts)
+        return user_text, user_uuid, asst_text, last_a_uuid, had_prose
 
-    if last_a_turn_id is None:
-        return None, None, None, None, False
-
-    had_prose = bool(text_parts)
-    asst_parts = text_parts + tool_parts if had_prose else tool_parts
-    asst_text = "\n\n".join(asst_parts)
-    # Use `<turn_id>:user` / `<turn_id>:assistant` so both halves disambiguate
-    # if two turns share an id (defensive — shouldn't happen).
-    user_uuid = f"{last_user_turn_id}:user"
-    asst_uuid = f"{last_a_turn_id}:assistant"
-    return user_text, user_uuid, asst_text, asst_uuid, had_prose
+    return None, None, None, None, False
 
 
 def find_last_turn(msgs: list) -> tuple:
@@ -327,12 +488,24 @@ def _load_state(state_path) -> dict:
         return {}
 
 
-def _save_state(state_path, d: dict) -> None:
-    try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(d))
-    except Exception:
-        pass
+def _save_state(state_path, session_id: str, value: str) -> None:
+    """Merge under a short lock so parallel sessions cannot lose each other's state."""
+    import fcntl
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = _load_state(state_path)
+        state[session_id] = value
+        with tempfile.NamedTemporaryFile("w", dir=state_path.parent, delete=False) as tmp:
+            json.dump(state, tmp)
+        os.replace(tmp.name, state_path)
+
+
+def mark_agy_interrupted(session_id: str, cwd: str) -> None:
+    # PreInvocation may replay the interrupted planner response, even if the
+    # Stop transcript had not flushed yet. Only an idle Stop can clear this.
+    _save_state(paths_for(resolve_data_dir(cwd))["state_path"], session_id, "agy:unfinished")
 
 
 def persist_last_turn(
@@ -340,13 +513,19 @@ def persist_last_turn(
     session_id: str,
     cwd: str,
     require_prose: bool = False,
+    *,
+    target: str = "",
+    turn_id: str = "",
+    last_assistant_message: str = "",
 ) -> str:
     if not transcript_path or not os.path.exists(transcript_path):
         return ""
 
     msgs = read_transcript(transcript_path)
-    if _is_codex_transcript(transcript_path):
-        user_text, user_uuid, asst_text, a_uuid, had_prose = find_last_turn_codex(msgs)
+    if target == "codex" or _is_codex_transcript(transcript_path):
+        user_text, user_uuid, asst_text, a_uuid, had_prose = find_last_turn_codex(msgs, turn_id, last_assistant_message)
+    elif target == "agy" or _is_agy_transcript(transcript_path, msgs):
+        user_text, user_uuid, asst_text, a_uuid, had_prose = find_last_turn_agy(msgs, allow_previous=not require_prose)
     else:
         user_text, user_uuid, asst_text, a_uuid, had_prose = find_last_turn(msgs)
     if not user_text or not asst_text or not user_uuid:
@@ -372,6 +551,11 @@ def persist_last_turn(
     # on_prompt) end up here; the second call should be a no-op when the
     # first already wrote the turn.
     state = _load_state(state_path)
+    if user_uuid.endswith(":user"):
+        if not require_prose and state.get(session_id) == "agy:unfinished":
+            return "skip"
+        digest = hashlib.sha256((user_text + "\0" + asst_text).encode()).hexdigest()
+        a_uuid = f"{a_uuid}:{digest}"
     if state.get(session_id) == a_uuid:
         return "skip"
 
@@ -388,26 +572,28 @@ def persist_last_turn(
     # (Stop vs UserPromptSubmit) doesn't re-judge the same turn. Fails open.
     from .goals import evaluate_turn_relevance
 
-    verdict = evaluate_turn_relevance(data_dir, user_text, asst_text)
+    retry_index = state.get(session_id) == "pending:" + a_uuid
+    verdict = "store" if retry_index else evaluate_turn_relevance(data_dir, user_text, asst_text)
     if verdict == "drop":
-        state[session_id] = a_uuid
-        _save_state(state_path, state)
+        _save_state(state_path, session_id, a_uuid)
         return "gated"
 
-    mem = Memory(data_dir=data_dir)
+    mem = Memory(data_dir=data_dir, lock_timeout=1.0)
     try:
         mem.ensure_session(session_id, cwd)
-        turn_id, action = mem.upsert_turn(session_id, user_uuid, user_text, asst_text, cwd)
+        turn_id, action = mem.upsert_turn(
+            session_id, user_uuid, user_text, asst_text, cwd, revive=False, retry_index=retry_index
+        )
     finally:
         mem.close()
 
-    if action in ("insert", "update"):
+    if action.removesuffix("_pending") in ("insert", "update"):
         try:
             from .summarizer import spawn_background
 
             spawn_background(str(data_dir), turn_id, judge=(verdict == "defer"))
         except Exception:
             pass
-        state[session_id] = a_uuid
-        _save_state(state_path, state)
+    marker = "pending:" + a_uuid if action.endswith("_pending") else a_uuid
+    _save_state(state_path, session_id, marker)
     return action

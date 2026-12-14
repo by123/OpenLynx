@@ -1,6 +1,6 @@
 """Embedding client — supports Voyage AI and OpenAI backends.
 
-Backend is controlled by the EMBEDDING_BACKEND env var: "voyage" (default) | "openai".
+Backend is controlled by the EMBEDDING_BACKEND env var: "voyage" (default) | "openai" | "local" (no vectors).
 """
 import os
 from functools import lru_cache
@@ -14,7 +14,7 @@ _DEFAULT_VOYAGE_MODEL = "voyage-3.5"
 _DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-large"
 
 
-def _backend() -> str:
+def embedding_backend() -> str:
     return os.environ.get("EMBEDDING_BACKEND", "voyage").strip().lower()
 
 
@@ -40,15 +40,16 @@ def _openai_client():
 def embed(texts: List[str], input_type: str = "document") -> List[List[float]]:
     if not texts:
         return []
-    backend = _backend()
+    backend = embedding_backend()
     if backend == "voyage":
         model = os.environ.get("VOYAGE_MODEL", _DEFAULT_VOYAGE_MODEL)
         resp = _voyage_client().embed(texts, model=model, input_type=input_type)
         return resp.embeddings
-    else:
+    if backend == "openai":
         model = os.environ.get("OPENAI_EMBEDDING_MODEL", _DEFAULT_OPENAI_EMBEDDING_MODEL)
         resp = _openai_client().embeddings.create(input=texts, model=model)
         return [d.embedding for d in resp.data]
+    raise ValueError(f"Backend {backend!r} does not provide vectors")
 
 
 def embed_one(text: str, input_type: str = "document") -> List[float]:

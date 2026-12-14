@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from ..embeddings import embed_one
+from ..embeddings import embed_one, embedding_backend
 
 logger = logging.getLogger(__name__)
 
@@ -24,13 +24,16 @@ class _SearchMixin:
         source: str = "both",
     ) -> List[Dict[str, Any]]:
         import os
-        backend = os.environ.get("EMBEDDING_BACKEND", "voyage")
+        backend = embedding_backend()
+        if backend == "local":
+            from ._local import search_local
+            return search_local(self.db, query, top_k, min_score, source)
         model = (
             os.environ.get("VOYAGE_MODEL", "voyage-3.5") if backend == "voyage"
             else os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-large")
         )
-        logger.info("[search] backend=%s model=%s top_k=%d min_score=%.2f query=%r",
-                    backend, model, top_k, min_score, query[:80])
+        logger.info("[search] backend=%s model=%s top_k=%d min_score=%.2f chars=%d",
+                    backend, model, top_k, min_score, len(query))
 
         qvec = embed_one(query, input_type="query")
         fetch_k = max(self._SEARCH_MIN_CANDIDATES, top_k * self._SEARCH_OVERFETCH)

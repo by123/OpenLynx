@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -12,12 +13,13 @@ from pathlib import Path
 
 from . import __version__
 from .config import (
+    AGY_HOOKS_PATH,
+    AGY_SKILLS_DIR,
     CLAUDE_SETTINGS_PATH,
     CODEX_CONFIG_PATH,
     CODEX_HOME,
     CODEX_HOOKS_PATH,
     DATA_DIR,
-    DB_PATH,
     ENV_FILE,
     GLOBAL_DATA_DIR,
     LEGACY_GLOBAL_DATA_DIR,
@@ -51,17 +53,27 @@ HOOK_COMMANDS = {
     "SessionEnd": ("lynx-memory-on-session-end", 60000),
 }
 
-# Codex CLI has no SessionEnd; we use SessionStart to summarize the previous
-# session on entry. Hook commands also receive `--target codex` so the entry
-# points pick the right output format and session-summary semantics.
+# SessionEnd is synchronous and limited to three seconds. It only queues work.
 CODEX_HOOK_COMMANDS = {
     "UserPromptSubmit": ("lynx-memory-on-prompt --target codex", 10),
     "Stop": ("lynx-memory-on-stop --target codex", 15),
-    "SessionStart": ("lynx-memory-on-session-end --target codex", 60),
+    "SessionEnd": ("lynx-memory-on-session-end --target codex", 3),
+}
+
+# Antigravity (AGY) uses top-level named hooks in ~/.gemini/config/hooks.json
+# with flat handler lists. PreInvocation fires before every model call (gated
+# on invocationNum == 0 in on_prompt); SessionStart summarizes the previous
+# session on entry (no SessionEnd event).
+AGY_HOOK_NAME = "openlynx"
+AGY_HOOK_COMMANDS = {
+    "PreInvocation": ("lynx-memory-on-prompt --target agy", 10),
+    "Stop": ("lynx-memory-on-stop --target agy", 15),
+    "SessionStart": ("lynx-memory-on-session-end --target agy", 60),
 }
 
 HOOK_MARKER_COMMANDS = {cmd for cmd, _ in HOOK_COMMANDS.values()}
 CODEX_HOOK_MARKER_COMMANDS = {cmd for cmd, _ in CODEX_HOOK_COMMANDS.values()}
+AGY_HOOK_MARKER_COMMANDS = {cmd for cmd, _ in AGY_HOOK_COMMANDS.values()}
 
 
 def _migrate_legacy_global_store() -> bool:
@@ -293,6 +305,48 @@ def _remove_codex_hook(payload: dict, event: str, command: str) -> bool:
     return changed
 
 
+def _parse_codex_config(text: str) -> dict:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Invalid {CODEX_CONFIG_PATH}: {exc}. No configuration written.") from exc
+
+
+def _codex_features(text: str) -> dict:
+    return _parse_codex_config(text).get("features", {})
+
+
+def _report_codex_hooks(payload: dict) -> None:
+    """Missing trust can be identified locally. Only Codex can verify a hash."""
+    config = _parse_codex_config(CODEX_CONFIG_PATH.read_text()) if CODEX_CONFIG_PATH.exists() else {}
+    states = config.get("hooks", {}).get("state", {})
+    if config.get("features", {}).get("hooks") is False:
+        _print_warn("Codex hooks disabled in config.toml")
+    print(f"  Codex registrations ({CODEX_HOOKS_PATH}). Verify trust using /hooks")
+    for event, (command, _) in CODEX_HOOK_COMMANDS.items():
+        blocks = payload.get("hooks", {}).get(event, [])
+        key = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+        positions = [
+            (i, j) for i, block in enumerate(blocks)
+            for j, handler in enumerate(block.get("hooks", []))
+            if handler.get("type") == "command" and handler.get("command") == command
+        ]
+        if not positions:
+            _print_warn(f"{event}: missing registration")
+        for i, j in positions:
+            state = states.get(f"{CODEX_HOOKS_PATH}:{key}:{i}:{j}", {})
+            if state.get("enabled") is False:
+                _print_warn(f"{event}: disabled")
+            elif not state.get("trusted_hash"):
+                _print_warn(f"{event}: review in Codex /hooks (no saved trust)")
+            else:
+                _print_ok(f"{event}: registered, trust record present")
+
+
 def _ensure_codex_feature_flag() -> bool:
     """Make sure ~/.codex/config.toml has `[features] hooks = true`.
 
@@ -303,7 +357,12 @@ def _ensure_codex_feature_flag() -> bool:
     """
     CODEX_HOME.mkdir(parents=True, exist_ok=True)
     text = CODEX_CONFIG_PATH.read_text() if CODEX_CONFIG_PATH.exists() else ""
+    features = _codex_features(text)
+    if "hooks" in features and "codex_hooks" not in features:
+        return False
     lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
     in_features = False
     has_features = False
     has_hooks = False
@@ -311,9 +370,9 @@ def _ensure_codex_feature_flag() -> bool:
     changed = False
 
     for line in lines:
-        stripped = line.strip()
+        stripped = line.partition("#")[0].strip()
         if stripped.startswith("[") and stripped.endswith("]"):
-            in_features = stripped == "[features]"
+            in_features = bool(re.fullmatch(r"\[\s*features\s*\]", stripped))
             has_features = has_features or in_features
             continue
         if not in_features or stripped.startswith("#"):
@@ -332,13 +391,13 @@ def _ensure_codex_feature_flag() -> bool:
         in_features = False
         inserted = False
         for line in lines:
-            stripped = line.strip()
+            stripped = line.partition("#")[0].strip()
             if stripped.startswith("[") and stripped.endswith("]"):
                 if in_features and not has_hooks and not inserted:
                     out.append("hooks = true\n")
                     inserted = True
                     changed = True
-                in_features = stripped == "[features]"
+                in_features = bool(re.fullmatch(r"\[\s*features\s*\]", stripped))
                 out.append(line)
                 continue
             if in_features and not stripped.startswith("#") and "=" in stripped:
@@ -362,6 +421,10 @@ def _ensure_codex_feature_flag() -> bool:
 
     bak = None
     if changed:
+        updated = _codex_features(new_text)
+        expected = features.get("hooks", features.get("codex_hooks", True))
+        if updated.get("hooks") != expected:
+            raise SystemExit("Unable to safely update [features]. No configuration written.")
         if CODEX_CONFIG_PATH.exists():
             bak = CODEX_CONFIG_PATH.with_suffix(f".toml.bak.{int(time.time())}")
             shutil.copy2(CODEX_CONFIG_PATH, bak)
@@ -369,6 +432,85 @@ def _ensure_codex_feature_flag() -> bool:
     if bak:
         _print_ok(f"Backed up config.toml → {bak.name}")
     return changed
+
+
+# --------------------------------------------------------------------- agy
+
+def _read_agy_hooks() -> dict:
+    if not AGY_HOOKS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(AGY_HOOKS_PATH.read_text())
+    except json.JSONDecodeError as e:
+        raise SystemExit(
+            f"Failed to parse {AGY_HOOKS_PATH}: {e}\n"
+            "Please fix the JSON manually before running this command."
+        )
+    if not isinstance(data, dict):
+        raise SystemExit(
+            f"Failed to parse {AGY_HOOKS_PATH}: top-level value must be a JSON object."
+        )
+    return data
+
+
+def _backup_agy_hooks() -> Path | None:
+    if not AGY_HOOKS_PATH.exists():
+        return None
+    bak = AGY_HOOKS_PATH.with_suffix(f".json.bak.{int(time.time())}")
+    shutil.copy2(AGY_HOOKS_PATH, bak)
+    return bak
+
+
+def _write_agy_hooks(payload: dict) -> None:
+    AGY_HOOKS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    AGY_HOOKS_PATH.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def _agy_event_has_command(handlers, command: str) -> bool:
+    if not isinstance(handlers, list):
+        return False
+    for h in handlers:
+        if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command") == command:
+            return True
+    return False
+
+
+def _ensure_agy_hook(payload: dict, event: str, command: str, timeout: int) -> bool:
+    entry = payload.get(AGY_HOOK_NAME)
+    if not isinstance(entry, dict):
+        entry = {}
+        payload[AGY_HOOK_NAME] = entry
+    changed = False
+    if entry.get("enabled") is False:
+        entry.pop("enabled", None)
+        changed = True
+    handlers = entry.setdefault(event, [])
+    if _agy_event_has_command(handlers, command):
+        return changed
+    handlers.append({"type": "command", "command": command, "timeout": timeout})
+    return True
+
+
+def _remove_agy_hook(payload: dict, event: str, command: str) -> bool:
+    entry = payload.get(AGY_HOOK_NAME)
+    if not isinstance(entry, dict):
+        return False
+    handlers = entry.get(event)
+    if not isinstance(handlers, list):
+        return False
+    kept = [
+        h for h in handlers
+        if not (isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command") == command)
+    ]
+    if len(kept) == len(handlers):
+        return False
+    if kept:
+        entry[event] = kept
+    else:
+        entry.pop(event, None)
+    if not any(k != "enabled" for k in entry):
+        payload.pop(AGY_HOOK_NAME, None)
+    return True
 
 
 def _ensure_env_file() -> bool:
@@ -385,6 +527,8 @@ def _ensure_env_file() -> bool:
                 k, v = line.split("=", 1)
                 existing[k.strip()] = v.strip()
 
+    if existing.get("EMBEDDING_BACKEND", "").strip("'\"").lower() == "local":
+        return True
     if not existing.get("VOYAGE_API_KEY"):
         try:
             key = input(
@@ -456,13 +600,18 @@ def _install_codex() -> None:
     print(f"  hooks:    {CODEX_HOOKS_PATH}")
     print(f"  config:   {CODEX_CONFIG_PATH}")
 
-    if _ensure_codex_feature_flag():
-        _print_ok(f"Enabled `[features] hooks = true` in {CODEX_CONFIG_PATH.name}")
+    _ensure_codex_feature_flag()
+    if _codex_features(CODEX_CONFIG_PATH.read_text()).get("hooks") is False:
+        _print_warn("Codex hooks are disabled in config.toml. Kept your setting.")
     else:
-        _print_ok("`hooks` already enabled")
+        _print_ok("Codex hooks enabled")
 
     payload = _read_codex_hooks()
     changed = False
+    # Do not shift unrelated hooks' positional trust keys on upgrade.
+    legacy = payload.get("hooks", {}).get("SessionStart", [])
+    if legacy and _hook_block_has_command(legacy[-1], CODEX_HOOK_COMMANDS["SessionEnd"][0]):
+        changed = _remove_codex_hook(payload, "SessionStart", CODEX_HOOK_COMMANDS["SessionEnd"][0])
     for event, (command, timeout) in CODEX_HOOK_COMMANDS.items():
         if _ensure_codex_hook(payload, event, command, timeout):
             _print_ok(f"Registered Codex hook: {event} → {command}")
@@ -470,6 +619,8 @@ def _install_codex() -> None:
         else:
             _print_ok(f"Codex hook already registered: {event}")
     if changed:
+        if CODEX_HOOKS_PATH.exists():
+            shutil.copy2(CODEX_HOOKS_PATH, _backup_path(CODEX_HOOKS_PATH))
         _write_codex_hooks(payload)
         _print_ok(f"Updated {CODEX_HOOKS_PATH}")
 
@@ -477,7 +628,31 @@ def _install_codex() -> None:
     codex_skills_dir = CODEX_HOME / "skills"
     if _install_openlynx_skill(codex_skills_dir):
         _print_ok(f"Installed Codex skill link: {codex_skills_dir / OPENLYNX_SKILL_NAME}")
-    print("  ! Restart any running `codex` process for hooks to take effect.")
+    print("  ! Restart Codex and review new or changed hooks with /hooks.")
+
+
+def _install_agy() -> None:
+    print(f"  hooks:    {AGY_HOOKS_PATH}")
+    print(f"  skills:   {AGY_SKILLS_DIR}")
+
+    payload = _read_agy_hooks()
+    changed = False
+    for event, (command, timeout) in AGY_HOOK_COMMANDS.items():
+        if _ensure_agy_hook(payload, event, command, timeout):
+            _print_ok(f"Registered AGY hook: {event} → {command}")
+            changed = True
+        else:
+            _print_ok(f"AGY hook already registered: {event}")
+    if changed:
+        bak = _backup_agy_hooks()
+        if bak:
+            _print_ok(f"Backed up hooks.json → {bak.name}")
+        _write_agy_hooks(payload)
+        _print_ok(f"Updated {AGY_HOOKS_PATH}")
+
+    if _install_openlynx_skill(AGY_SKILLS_DIR):
+        _print_ok(f"Installed AGY skill link: {AGY_SKILLS_DIR / OPENLYNX_SKILL_NAME}")
+    print("  ! Restart any running `agy` / Antigravity session for hooks to take effect.")
 
 
 def _any_summary_key() -> bool:
@@ -573,6 +748,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     if "codex" in targets:
         print()
         _install_codex()
+    if "agy" in targets:
+        print()
+        _install_agy()
 
     print()
     print("Done. Open a new session in your CLI and chat for a few turns.")
@@ -623,7 +801,7 @@ def _uninstall_codex() -> None:
     else:
         payload = _read_codex_hooks()
         any_removed = False
-        for event, (command, _) in CODEX_HOOK_COMMANDS.items():
+        for event, (command, _) in {**CODEX_HOOK_COMMANDS, "SessionStart": CODEX_HOOK_COMMANDS["SessionEnd"]}.items():
             if _remove_codex_hook(payload, event, command):
                 _print_ok(f"Removed Codex hook: {event} → {command}")
                 any_removed = True
@@ -641,6 +819,29 @@ def _uninstall_codex() -> None:
         _print_ok(f"Removed Codex skill link: {codex_skills_dir / OPENLYNX_SKILL_NAME}")
 
 
+def _uninstall_agy() -> None:
+    if not AGY_HOOKS_PATH.exists():
+        _print_warn(f"{AGY_HOOKS_PATH} does not exist; nothing to do.")
+    else:
+        payload = _read_agy_hooks()
+        any_removed = False
+        for event, (command, _) in AGY_HOOK_COMMANDS.items():
+            if _remove_agy_hook(payload, event, command):
+                _print_ok(f"Removed AGY hook: {event} → {command}")
+                any_removed = True
+        if any_removed:
+            bak = _backup_agy_hooks()
+            if bak:
+                _print_ok(f"Backed up hooks.json → {bak.name}")
+            _write_agy_hooks(payload)
+            _print_ok(f"Updated {AGY_HOOKS_PATH}")
+        else:
+            _print_warn("No lynx-memory hooks were present in AGY hooks.json.")
+
+    if _remove_openlynx_skill(AGY_SKILLS_DIR):
+        _print_ok(f"Removed AGY skill link: {AGY_SKILLS_DIR / OPENLYNX_SKILL_NAME}")
+
+
 def cmd_uninstall(args: argparse.Namespace) -> int:
     targets = _resolve_targets(args.target)
     print(f"lynx-memory — removing hooks for: {', '.join(targets)}")
@@ -649,11 +850,28 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         _uninstall_claude_code()
     if "codex" in targets:
         _uninstall_codex()
+    if "agy" in targets:
+        _uninstall_agy()
 
     print()
     print(f"Your memory data is preserved at: {DATA_DIR}")
     print("Delete it manually if you want a clean slate:")
     print(f"  rm -rf {DATA_DIR}")
+    return 0
+
+
+def cmd_recall(args: argparse.Namespace) -> int:
+    """Read local candidates for the current agent, without starting another model."""
+    from .storage import search_scoped
+
+    results = search_scoped(args.query, cwd=str(Path.cwd()), scope=args.scope,
+                            top_k=max(1, min(args.limit, 20)), min_score=0.3, local_only=True)
+    for hit in results:
+        day = time.strftime("%Y-%m-%d", time.localtime(hit["ts"]))
+        print(f'[{day} {hit["scope"]} {hit["kind"]} {hit["score"]:.2f}]')
+        print(hit["text"][:1200])
+    if not results:
+        print("No matching local memories.")
     return 0
 
 
@@ -687,9 +905,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  hook log       : {LOG_PATH}")
     print(f"  settings.json  : {CLAUDE_SETTINGS_PATH}  (exists={CLAUDE_SETTINGS_PATH.exists()})")
 
-    load_env()
-    have_key = bool(os.environ.get("VOYAGE_API_KEY"))
-    print(f"  VOYAGE_API_KEY : {'set' if have_key else 'MISSING'}")
+    backend = os.environ.get("EMBEDDING_BACKEND", "voyage").strip().lower()
+    print(f"  recall backend : {backend}")
+    if backend != "local":
+        key = "OPENAI_API_KEY" if backend == "openai" else "VOYAGE_API_KEY"
+        print(f"  {key} : {'set' if os.environ.get(key) else 'MISSING'}")
 
     if CLAUDE_SETTINGS_PATH.exists():
         try:
@@ -705,17 +925,27 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if CODEX_HOOKS_PATH.exists():
         try:
-            payload = _read_codex_hooks()
+            _report_codex_hooks(_read_codex_hooks())
         except SystemExit as e:
             _print_err(str(e))
             return 1
-        print(f"  Codex hooks ({CODEX_HOOKS_PATH}):")
-        for event, (command, _) in CODEX_HOOK_COMMANDS.items():
-            blocks = payload.get("hooks", {}).get(event, [])
-            present = any(_hook_block_has_command(b, command) for b in blocks)
+
+    if AGY_HOOKS_PATH.exists():
+        try:
+            payload = _read_agy_hooks()
+        except SystemExit as e:
+            _print_err(str(e))
+            return 1
+        entry = payload.get(AGY_HOOK_NAME)
+        disabled = isinstance(entry, dict) and entry.get("enabled") is False
+        suffix = " [disabled]" if disabled else ""
+        print(f"  Antigravity (AGY) hooks ({AGY_HOOKS_PATH}){suffix}:")
+        for event, (command, _) in AGY_HOOK_COMMANDS.items():
+            handlers = entry.get(event, []) if isinstance(entry, dict) else []
+            present = (not disabled) and _agy_event_has_command(handlers, command)
             print(f"    {event:<18} {'✓' if present else '✗'}  {command}")
 
-    if active_paths["db_path"].exists() and have_key:
+    if active_paths["db_path"].exists() or active_paths["db_path"].with_name("sync-memory.db").exists():
         try:
             from .storage import Memory
             mem = Memory(data_dir=active)
@@ -796,32 +1026,61 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _print_err(f"Data dir not writable: {e}")
         rc = 1
 
-    load_env()
-    if not os.environ.get("VOYAGE_API_KEY"):
-        _print_err("VOYAGE_API_KEY is not set (run `lynx-memory init`).")
-        rc = 1
+    active = resolve_data_dir(Path.cwd())
+    load_env(active)
+    backend = os.environ.get("EMBEDDING_BACKEND", "voyage").strip().lower()
+    if backend == "local":
+        from .storage._local import search_snapshot
+        try:
+            search_snapshot(active, "OpenLynx", 1, 0, str(Path.cwd()))
+            _print_ok("local keyword recall enabled. No embedding API required.")
+        except sqlite3.Error as e:
+            _print_err(f"Could not read local memory: {e}")
+            rc = 1
     else:
         try:
             from .embeddings import embed_one
             v = embed_one("hello world", input_type="query")
             if isinstance(v, list) and len(v) > 0:
-                _print_ok(f"Voyage API call OK (embedding dim={len(v)}).")
+                _print_ok(f"{backend} API call OK (embedding dim={len(v)}).")
             else:
                 _print_err("Voyage API returned an empty embedding.")
                 rc = 1
         except Exception as e:
-            _print_err(f"Voyage API call failed: {e}")
+            _print_err(f"{backend} API call failed: {e}")
             rc = 1
 
     if CLAUDE_SETTINGS_PATH.exists():
         try:
             _read_settings()
-            _print_ok(f"settings.json is valid JSON.")
+            _print_ok("settings.json is valid JSON.")
         except SystemExit as e:
             _print_err(str(e))
             rc = 1
     else:
-        _print_warn(f"settings.json does not exist yet (run `lynx-memory init`).")
+        _print_warn("settings.json does not exist yet (run `lynx-memory init`).")
+
+    if CODEX_HOOKS_PATH.exists():
+        try:
+            _report_codex_hooks(_read_codex_hooks())
+        except SystemExit as e:
+            _print_err(str(e))
+            rc = 1
+
+    if AGY_HOOKS_PATH.exists():
+        try:
+            entry = _read_agy_hooks().get(AGY_HOOK_NAME, {})
+            if not isinstance(entry, dict) or entry.get("enabled") is False:
+                _print_warn("AGY hooks disabled or invalid")
+            else:
+                for event, (command, _) in AGY_HOOK_COMMANDS.items():
+                    if _agy_event_has_command(entry.get(event), command):
+                        _print_ok(f"AGY {event}: registered")
+                    else:
+                        _print_warn(f"AGY {event}: missing registration")
+        except SystemExit as e:
+            _print_err(str(e))
+            rc = 1
 
     return rc
 
@@ -1726,10 +1985,16 @@ def cmd_web(args: argparse.Namespace) -> int:
 def main() -> None:
     p = argparse.ArgumentParser(
         prog="lynx-memory",
-        description="Persistent semantic memory for Claude Code.",
+        description="Persistent semantic memory for Claude Code, Codex CLI, and Antigravity (AGY).",
     )
     p.add_argument("--version", action="version", version=f"lynx-memory {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("recall", help="Find local memories without API or model calls")
+    sp.add_argument("query")
+    sp.add_argument("--scope", choices=("auto", "project", "global", "merged"), default="auto")
+    sp.add_argument("--limit", type=int, default=5)
+    sp.set_defaults(func=cmd_recall)
 
     sp = sub.add_parser("init", help="Install hooks for one or more CLI hosts")
     sp.add_argument(

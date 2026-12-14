@@ -7,11 +7,8 @@ import sqlite3
 from pathlib import Path
 from typing import List, Optional
 
-import chromadb
-from chromadb.config import Settings
-
 from ..config import GLOBAL_DATA_DIR, ensure_dirs, paths_for
-from ..embeddings import embed_one
+from ..embeddings import embed_one, embedding_backend
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +327,44 @@ def _release_replica_lock(fd) -> None:
         pass
 
 
+def resolve_sync(data_dir: Path) -> "tuple[str, str, bool]":
+    """Resolve this store's sync config as (url, token, enabled).
+
+    A project store reads `<data_dir>/sync.json` (its own Turso DB, written
+    by `lynx-memory sync init`); the GLOBAL store falls back to the
+    OPENLYNX_SYNC_* env vars. Per-store config avoids the env-var collision
+    that would happen if project and global shared OPENLYNX_SYNC_URL in one
+    process (e.g. the web server). Unconfigured stores get ("", "", False).
+    """
+    import json
+
+    cfg = data_dir / "sync.json"
+    if cfg.exists():
+        try:
+            d = json.loads(cfg.read_text())
+            return (
+                str(d.get("url", "")).strip(),
+                str(d.get("token", "")).strip(),
+                bool(d.get("enabled", True)),
+            )
+        except Exception:
+            logger.exception("invalid sync.json at %s", cfg)
+            return "", "", False
+
+    try:
+        is_global = data_dir.resolve() == GLOBAL_DATA_DIR.resolve()
+    except Exception:
+        is_global = data_dir == GLOBAL_DATA_DIR
+    if is_global:
+        return (
+            os.environ.get("OPENLYNX_SYNC_URL", "").strip(),
+            os.environ.get("OPENLYNX_SYNC_TOKEN", "").strip(),
+            os.environ.get("OPENLYNX_SYNC_ENABLED", "").strip().lower()
+            in ("1", "true", "yes", "on"),
+        )
+    return "", "", False
+
+
 class _MemoryBase:
     def __init__(
         self,
@@ -395,6 +430,9 @@ class _MemoryBase:
             self.turns = LibsqlVectorCollection(self.db, "turn")
             self.summaries = LibsqlVectorCollection(self.db, "summary")
         else:
+            import chromadb
+            from chromadb.config import Settings
+
             self.chroma = chromadb.PersistentClient(
                 path=str(self.chroma_dir),
                 settings=Settings(anonymized_telemetry=False),
@@ -405,43 +443,6 @@ class _MemoryBase:
             self.summaries = self.chroma.get_or_create_collection(
                 "summaries", embedding_function=None, metadata={"hnsw:space": "cosine"}
             )
-
-    def _resolve_sync(self) -> "tuple[str, str, bool]":
-        """Resolve this store's sync config as (url, token, enabled).
-
-        A project store reads `<data_dir>/sync.json` (its own Turso DB, written
-        by `lynx-memory sync init`); the GLOBAL store falls back to the
-        OPENLYNX_SYNC_* env vars. Per-store config avoids the env-var collision
-        that would happen if project and global shared OPENLYNX_SYNC_URL in one
-        process (e.g. the web server). Unconfigured stores get ("", "", False).
-        """
-        import json
-
-        cfg = self.data_dir / "sync.json"
-        if cfg.exists():
-            try:
-                d = json.loads(cfg.read_text())
-                return (
-                    str(d.get("url", "")).strip(),
-                    str(d.get("token", "")).strip(),
-                    bool(d.get("enabled", True)),
-                )
-            except Exception:
-                logger.exception("invalid sync.json at %s", cfg)
-                return "", "", False
-
-        try:
-            is_global = self.data_dir.resolve() == GLOBAL_DATA_DIR.resolve()
-        except Exception:
-            is_global = self.data_dir == GLOBAL_DATA_DIR
-        if is_global:
-            return (
-                os.environ.get("OPENLYNX_SYNC_URL", "").strip(),
-                os.environ.get("OPENLYNX_SYNC_TOKEN", "").strip(),
-                os.environ.get("OPENLYNX_SYNC_ENABLED", "").strip().lower()
-                in ("1", "true", "yes", "on"),
-            )
-        return "", "", False
 
     def _open_db(self) -> "tuple[bool, bool]":
         """Open self.db. Returns (synced, init_schema).
@@ -463,7 +464,7 @@ class _MemoryBase:
         """
         import time
 
-        sync_url, sync_token, enabled = self._resolve_sync()
+        sync_url, sync_token, enabled = resolve_sync(self.data_dir)
 
         if enabled and sync_url and sync_token:
             try:
@@ -556,7 +557,9 @@ class _MemoryBase:
         user_msg: str,
         assistant_msg: str,
         action: str = "upsert",
-    ) -> None:
+    ) -> bool:
+        if embedding_backend() == "local":
+            return True
         doc = f"User: {user_msg}\n\nAssistant: {assistant_msg}"
         meta = {"session_id": session_id, "ts": ts, "cwd": cwd or ""}
         try:
@@ -570,12 +573,16 @@ class _MemoryBase:
                     documents=[doc],
                     metadatas=[meta],
                 )
+            return True
         except Exception:
             logger.exception("turn indexing failed for %s", turn_id)
+            return False
 
     def _index_summary_document(
         self, summary_id: str, *, session_id: str, ts: float, summary: str
     ) -> None:
+        if embedding_backend() == "local":
+            return
         try:
             vec = embed_one(summary, input_type="document")
             self.summaries.add(

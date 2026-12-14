@@ -19,6 +19,8 @@ _BLOCKS = [
     re.compile(r"<local-command-stderr>.*?</local-command-stderr>", re.S),
     re.compile(r"<local-command-caveat>.*?</local-command-caveat>", re.S),
     re.compile(r"<memory>\s*Relevant context from prior conversations.*?</memory>", re.S),
+    re.compile(r"<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|\Z)", re.S),
+    re.compile(r"<USER_SETTINGS_CHANGE>.*?(?:</USER_SETTINGS_CHANGE>|\Z)", re.S),
 ]
 
 # skill body injected as a user message → keep only its name
@@ -27,7 +29,7 @@ _SKILL_BASE = re.compile(r"Base directory for this skill:.*", re.S)
 # slash command wrapper → "/name args"
 _CMD_NAME = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 _CMD_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
-_CMD_MISC = re.compile(r"</?command-(message|contents)>", re.S)
+_CMD_MISC = re.compile(r"</?(?:command-(?:message|contents)|USER_REQUEST)>", re.S)
 _IMAGE = re.compile(r"\[Image: original \d+x\d+[^\]]*\]")
 _MULTI_NL = re.compile(r"\n{3,}")
 
@@ -59,4 +61,4 @@ def clean_user_text(text: str) -> str:
 def is_noise_prompt(text: str) -> bool:
     """True when a prompt carries no human-authored text (e.g. only a
     <task-notification> envelope) — recall for it is wasted context."""
-    return len(clean_user_text(text or "")) < 4
+    return not clean_user_text(text or "")

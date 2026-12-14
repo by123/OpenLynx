@@ -48,7 +48,7 @@ lynx-memory init
 `init` 会：
 
 1. 创建共享的 OpenLynx 主目录 `~/.openlynx/`。
-2. 提示你输入 `VOYAGE_API_KEY`（免费申请：https://www.voyageai.com/）。
+2. 使用默认 Voyage 后端时提示输入 `VOYAGE_API_KEY`。已配置本地检索时跳过这一步。
 3. 写入默认配置 `MIN_SCORE=0.7`、`SUMMARY_ENABLED=1`、`SUMMARY_BACKEND=auto`；设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 或 `QWEN_API_KEY` 以启用每轮摘要（也可之后在 Web UI ⚙ 设置面板里配置）。
 4. 备份现有的 `~/.claude/settings.json`，注入三个 hook。
 5. 把共享 commands 和 OpenLynx skill 链接到支持的宿主目录。
@@ -80,24 +80,49 @@ lynx-memory status
 
 你应该能看到 `turns` 和 `chroma_turns` 在涨。
 
-## Codex CLI（跨宿主记忆）
+## 本地检索
 
-同一份记忆库也可以接入 [Codex CLI](https://developers.openai.com/codex/cli)：
+在 `~/.openlynx/.env` 中设置以下三项，hook 就能使用已有对话和摘要，无需向量 API、下载模型或启动额外的模型进程。
 
-```bash
-lynx-memory init --target codex   # 或 --target all 同时安装两边
+```dotenv
+EMBEDDING_BACKEND=local
+SUMMARY_ENABLED=0
+GOAL_GATING_ENABLED=0
 ```
 
-会写入 `~/.codex/hooks.json`，在 `~/.codex/config.toml` 设置
-`[features] hooks = true`，并注册三个 hook（`UserPromptSubmit` → 注入；
-`Stop` → 持久化；`SessionStart` → 给上一段会话生成摘要，因为 Codex 没有
-`SessionEnd` 事件）。
+`lynx-memory recall "数据库 端口" --limit 5` 只读查询本机记录。默认按当前目录选择项目库或全局库，跨项目查询可以加 `--scope merged`。支持中文相邻双字、英文关键词和代码标识符。短句“继续”“上次呢”只取同一工作目录最近两轮。词义相近但用词不同的记录可能漏掉，可换关键词再查。
 
-Codex 的 `additionalContext` 字段会被完整尊重，记忆注入方式与 Claude Code 一致。
-**hook 在会话启动时加载，请重启正在运行的 `codex` 进程后才会生效。**
+本地模式按词项覆盖率和稀有程度排序，由当前会话判断相关性。候选片段会占用当前会话上下文。已有向量保留，新增记录不生成向量。查询不会写入检索历史或触发远程拉取，启用同步的库读取本地副本。原有对话保存与 Turso 同步设置仍然有效。单独配置的定时任务不受这些 hook 设置控制。
 
-在 Claude Code 写下的对话可以在 Codex 里被召回（反之亦然），因为两边都写入同一个
-`~/.openlynx/` 下的 SQLite + Chroma 仓库。
+## Codex CLI（跨宿主记忆）
+
+```bash
+lynx-memory init --target codex
+```
+
+使用支持 [SessionEnd 的 Codex 版本](https://developers.openai.com/codex/hooks)。重启后在 `/hooks` 检查并信任新增或变更的命令。安装保留显式关闭的 `features.hooks` 设置。
+
+- `UserPromptSubmit` 通过 `additionalContext` 提供候选记录。
+- `Stop` 按 `turn_id` 保存最终回答。下一轮提交时可补写迟到的内容。
+- `SessionEnd` 只提交当前会话的后台任务。升级时，若删除旧 `SessionStart` 会挪动其他 hook 的位置，该注册会保留并直接退出。
+
+## Antigravity / AGY（跨宿主记忆）
+
+同一份记忆库也支持接入 Google Antigravity（`agy` CLI、Antigravity 2.0 桌面端与 IDE）：
+
+```bash
+lynx-memory init --target agy     # 或 --target all 同时安装 Claude Code、Codex 和 AGY
+```
+
+会在 `~/.gemini/config/hooks.json` 写入独立的 `"openlynx"` 命名 hook（保留已有其它 hook），
+并把 OpenLynx skill 链接到 `~/.gemini/config/skills/openlynx`：
+
+- `PreInvocation`（仅在每轮首次调用 `invocationNum == 0` 且为主会话时触发）→ 通过 `injectSteps`（`systemMessage`）注入 `<project-brief>` 与 `<memory>`。
+- `Stop` → 从宿主提供的 transcript 读取已完成对话，跳过取消、出错及仍有后台任务的轮次。
+- `SessionStart` → 开启摘要后，仅考虑同一工作目录、至少两轮且空闲超过 30 分钟的 AGY 会话。
+
+**请重启正在运行的 `agy` / Antigravity 会话使 hook 生效。**
+Claude Code、Codex 与 AGY 共享同一份 `~/.openlynx/`（及项目级 `.lynx-memory/`）记忆库，三端可互相召回。
 
 ## 命令
 
@@ -460,7 +485,7 @@ rm -rf ~/.openlynx                       # 直接 rm（不可逆）
 ## 隐私说明
 
 - 所有数据保存在你本机的 `~/.openlynx/`。
-- 外部请求：**Voyage AI**（embedding，包含你的 prompt 文本）；**OpenAI**、**DeepSeek** 或 **Qwen** 用于每轮和会话级摘要（需配置 API Key，可通过 `.env` 或 Web UI ⚙ 设置面板配置）。
+- 使用默认向量后端时，外部请求包括 **Voyage AI**（embedding，包含你的 prompt 文本）；**OpenAI**、**DeepSeek** 或 **Qwen** 用于每轮和会话级摘要（需配置 API Key，可通过 `.env` 或 Web UI ⚙ 设置面板配置）。
 - 不想让每轮内容被发去做摘要的话，设 `SUMMARY_ENABLED=0`。
 - **云端同步默认关闭。** 一旦开启，你的记忆（turn、摘要、标签和向量 embedding）会
   上传到**你自己的** Turso 数据库；保持关闭即可让一切只留在本地。

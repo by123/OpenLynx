@@ -360,6 +360,7 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
                   value={settings.embedding_backend}
                   onChange={(e) => setSettings((s) => ({ ...s, embedding_backend: e.target.value }))}
                 >
+                  <option value="local">{t("settings.localRecall")}</option>
                   <option value="voyage">Voyage AI</option>
                   <option value="openai">OpenAI</option>
                 </select>
@@ -511,6 +512,8 @@ export function SettingsPanel({ open, onClose, onProjectsChanged }: Props) {
                   disabled={!settings.summary_enabled}
                 >
                   <option value="openai">OpenAI</option>
+                  <option value="auto">Auto</option>
+                  <option value="claude">Claude CLI</option>
                   <option value="deepseek">DeepSeek</option>
                   <option value="qwen">Qwen</option>
                 </select>

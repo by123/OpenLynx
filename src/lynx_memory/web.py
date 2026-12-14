@@ -532,9 +532,9 @@ def create_app() -> FastAPI:
             return stored.get(key) or os.environ.get(key, "") or ""
 
         raw_backend = _get("SUMMARY_BACKEND", "")
-        backend = raw_backend if raw_backend in ("openai", "deepseek", "qwen") else "openai"
+        backend = raw_backend if raw_backend in ("openai", "deepseek", "qwen", "claude", "auto") else "openai"
         raw_emb = _get("EMBEDDING_BACKEND", "voyage")
-        embedding_backend = raw_emb if raw_emb in ("voyage", "openai") else "voyage"
+        embedding_backend = raw_emb if raw_emb in ("voyage", "openai", "local") else "voyage"
         return {
             "summary_enabled": _get("SUMMARY_ENABLED", "1") not in ("0", "false", "off", "no"),
             "top_k": int(_get("TOP_K", "5")),

@@ -52,7 +52,7 @@ lynx-memory init
 `init` will:
 
 1. Create the shared OpenLynx home at `~/.openlynx/`.
-2. Prompt for your `VOYAGE_API_KEY` (get one free at https://www.voyageai.com/).
+2. Prompt for a `VOYAGE_API_KEY` when using the default Voyage backend. Local recall skips this step.
 3. Write the default `.env` (`MIN_SCORE=0.7`, `SUMMARY_ENABLED=1`, `SUMMARY_BACKEND=auto`) — set `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `QWEN_API_KEY` to enable per-turn summarization (configurable later via the Web UI ⚙ Settings panel).
 4. Back up your existing `~/.claude/settings.json` and add the three hooks.
 5. Link shared commands and the OpenLynx skill into supported host directories.
@@ -85,25 +85,50 @@ lynx-memory status
 
 You should see `turns` and `chroma_turns` counters going up.
 
-## Codex CLI (cross-host memory)
+## Local recall
 
-Same memory store, also wired into [Codex CLI](https://developers.openai.com/codex/cli):
+Set these values in `~/.openlynx/.env` to use existing turns and notes without an embedding service, a model download or a separate model call from hooks.
 
-```bash
-lynx-memory init --target codex   # or --target all to install both
+```dotenv
+EMBEDDING_BACKEND=local
+SUMMARY_ENABLED=0
+GOAL_GATING_ENABLED=0
 ```
 
-This writes `~/.codex/hooks.json`, sets `[features] hooks = true` in
-`~/.codex/config.toml`, and registers three hooks (`UserPromptSubmit` →
-inject, `Stop` → persist, `SessionStart` → summarize the previous session,
-since Codex has no `SessionEnd` event).
+Run `lynx-memory recall "database port" --limit 5` for a read-only search. Scope follows the current project by default. Use `--scope merged` for cross-project queries. Local matching uses Chinese character pairs, English keywords and identifiers. Short follow-ups like “继续” and “continue” retrieve the latest two turns in the same working directory. Try synonyms if a query misses a differently worded answer.
 
-Codex's `additionalContext` field is fully respected, so retrieved memory is
-injected exactly like in Claude Code. **Restart any running `codex` process for
-hooks to take effect** — they're loaded at session start.
+The active agent evaluates excerpts ranked by term coverage and rarity. They consume context in the current session. Existing vectors are preserved and new rows need no vectors. Local queries read the on-disk snapshot without a remote pull or retrieval-history write. Existing Turso synchronization on writes and independent scheduled jobs remain configured.
 
-A turn typed in Claude Code can be recalled inside Codex (and vice versa)
-because both write to the same SQLite + Chroma store at `~/.openlynx/`.
+## Codex CLI (cross-host memory)
+
+```bash
+lynx-memory init --target codex
+```
+
+Use a Codex release supporting [SessionEnd](https://developers.openai.com/codex/hooks). Restart Codex and review new or changed commands in `/hooks`. Installation respects explicitly disabled hooks.
+
+- `UserPromptSubmit` injects candidates via `additionalContext`.
+- `Stop` saves final answers by `turn_id`. A subsequent prompt can recover late transcript updates.
+- `SessionEnd` queues work for the current session only. On upgrade, an old `SessionStart` entry stays inert if removing it would shift other hooks' positions.
+
+## Antigravity / AGY (cross-host memory)
+
+The same memory store also works with Google Antigravity (`agy` CLI, Antigravity 2.0 App, and Antigravity IDE):
+
+```bash
+lynx-memory init --target agy     # or --target all to install Claude Code, Codex, and AGY
+```
+
+This adds a named `"openlynx"` hook block to `~/.gemini/config/hooks.json`
+(preserving existing hooks) and links the OpenLynx skill into
+`~/.gemini/config/skills/openlynx`:
+
+- `PreInvocation` (`invocationNum == 0`, top-level conversation only) → injects `<project-brief>` + `<memory>` via `injectSteps` (`systemMessage`).
+- `Stop` → reads the supplied transcript and skips cancellations, failures and unfinished background tasks.
+- `SessionStart` → when summaries are enabled, considers only AGY sessions with at least two turns in the same directory after 30 idle minutes.
+
+**Restart any running `agy` / Antigravity session for hooks to take effect.**
+Turns written in Claude Code, Codex, and AGY all share `~/.openlynx/` (and project-local `.lynx-memory/` stores).
 
 ## CLI
 
@@ -482,7 +507,7 @@ rm -rf ~/.openlynx                       # nuke directly (irreversible)
 ## Privacy
 
 - All data stays on your machine in `~/.openlynx/`.
-- Outbound calls: **Voyage AI** for embeddings (your prompt text); **OpenAI**, **DeepSeek**, or **Qwen** for per-turn and session summaries (requires an API key — set via `.env` or the Web UI ⚙ Settings panel).
+- The default vector backend calls **Voyage AI** for embeddings (your prompt text); **OpenAI**, **DeepSeek**, or **Qwen** for per-turn and session summaries (requires an API key — set via `.env` or the Web UI ⚙ Settings panel).
 - Set `SUMMARY_ENABLED=0` if you don't want per-turn summaries to leave the box.
 - **Cloud sync is off by default.** When you enable it, your memory (turns,
   summaries, tags, and vector embeddings) is uploaded to **your own** Turso

@@ -236,9 +236,11 @@ def rewrite_turns(data_dir: Path, *, provider: str, model: Optional[str], jobs: 
 def _embed_paced(texts: List[str], log: Callable[[str], None]) -> List[Optional[list]]:
     """Embed in small batches, backing off on rate limits (free Voyage keys
     allow ~3 requests / 10K tokens per minute). Failed items → None."""
-    from .embeddings import embed
+    from .embeddings import embed, embedding_backend
 
     out: List[Optional[list]] = [None] * len(texts)
+    if embedding_backend() == "local":
+        return out
     batch = 20
     i = 0
     while i < len(texts):

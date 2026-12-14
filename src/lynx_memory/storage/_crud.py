@@ -68,9 +68,12 @@ class _CrudMixin:
         user_msg: str,
         assistant_msg: str,
         cwd: Optional[str] = None,
+        *,
+        revive: bool = True,
+        retry_index: bool = False,
     ) -> tuple:
         row = self.db.execute(
-            "SELECT id, assistant_msg, deleted_at FROM turns "
+            "SELECT id, ts, user_msg, assistant_msg, deleted_at FROM turns "
             "WHERE session_id = ? AND user_uuid = ?",
             (session_id, user_uuid),
         ).fetchone()
@@ -87,19 +90,33 @@ class _CrudMixin:
             action = "insert"
         else:
             turn_id = row["id"]
-            if row["assistant_msg"] == assistant_msg and row["deleted_at"] is None:
+            if row["deleted_at"] is not None and not revive:
+                return turn_id, "skip"
+            # Older Codex rows included progress paragraphs before the same
+            # final answer. A safety-net replay must preserve their notes.
+            same_reply = row["assistant_msg"] == assistant_msg or (
+                not revive and user_uuid.endswith(":user") and not user_uuid.startswith("agy-step-")
+                and row["assistant_msg"].endswith("\n\n" + assistant_msg)
+            )
+            if row["user_msg"] == user_msg and same_reply and row["deleted_at"] is None:
+                if retry_index and not self._index_turn_document(
+                    turn_id, session_id=session_id, ts=row["ts"], cwd=cwd,
+                    user_msg=user_msg, assistant_msg=assistant_msg,
+                ):
+                    return turn_id, "skip_pending"
                 return turn_id, "skip"
             # Re-ingesting revives a previously soft-deleted turn (deleted_at=NULL)
             # and re-indexes it below, so it reappears in search/listings.
             self.db.execute(
                 "UPDATE turns SET assistant_msg = ?, ts = ?, user_msg = ?, cwd = ?, "
+                "summary = NULL, summary_model = NULL, summary_source = NULL, summary_ts = NULL, "
                 "deleted_at = NULL WHERE id = ?",
                 (assistant_msg, ts, user_msg, cwd, turn_id),
             )
             self.db.commit()
             action = "update"
 
-        self._index_turn_document(
+        indexed = self._index_turn_document(
             turn_id,
             session_id=session_id,
             ts=ts,
@@ -109,7 +126,7 @@ class _CrudMixin:
             action=action,
         )
         self.refresh_auto_tags(turn_id, user_msg=user_msg, assistant_msg=assistant_msg, cwd=cwd)
-        return turn_id, action
+        return turn_id, action if indexed else action + "_pending"
 
     def get_turn(self, turn_id: str) -> Optional[Dict[str, Any]]:
         row = self.db.execute(
@@ -344,35 +361,24 @@ class _CrudMixin:
         self._index_summary_document(sid, session_id=session_id, ts=ts, summary=summary)
         return sid
 
-    def find_unsummarized_session(
-        self, exclude_session_id: Optional[str] = None, min_turns: int = 2
-    ) -> Optional[str]:
-        """Most recent session with >= min_turns turns and no summary yet.
-
-        Used by the Codex SessionStart hook to summarize the previous session
-        on the way into a new one (Codex has no SessionEnd event).
-        """
-        rows = self.db.execute(
+    def find_idle_agy_session(self, cwd: str, exclude_session_id: str) -> Optional[str]:
+        """A new AGY session is not evidence that a different session ended."""
+        row = self.db.execute(
             """
-            SELECT s.id
-              FROM sessions s
-              LEFT JOIN summaries m ON m.session_id = s.id AND m.deleted_at IS NULL
-             WHERE m.id IS NULL
-               AND (? IS NULL OR s.id != ?)
-             ORDER BY s.started_at DESC
-             LIMIT 20
+            SELECT t.session_id
+              FROM turns t
+             WHERE t.deleted_at IS NULL AND t.session_id != ?
+               AND NOT EXISTS (SELECT 1 FROM summaries m WHERE m.session_id=t.session_id
+                               AND m.deleted_at IS NULL)
+             GROUP BY t.session_id
+            HAVING COUNT(*) >= 2 AND MAX(t.ts) < ?
+               AND COUNT(*) = SUM(CASE WHEN t.user_uuid LIKE 'agy-step-%:user' AND t.cwd = ?
+                                        THEN 1 ELSE 0 END)
+             ORDER BY MAX(t.ts) DESC LIMIT 1
             """,
-            (exclude_session_id, exclude_session_id),
-        ).fetchall()
-        for r in rows:
-            sid = r["id"]
-            n = self.db.execute(
-                "SELECT COUNT(*) AS c FROM turns WHERE session_id = ? AND deleted_at IS NULL",
-                (sid,),
-            ).fetchone()["c"]
-            if n >= min_turns:
-                return sid
-        return None
+            (exclude_session_id, time.time() - 1800, cwd),
+        ).fetchone()
+        return row["session_id"] if row else None
 
     def forget_summary(self, summary_id: str) -> bool:
         """Soft-delete a single summary (see `forget_summaries`)."""
